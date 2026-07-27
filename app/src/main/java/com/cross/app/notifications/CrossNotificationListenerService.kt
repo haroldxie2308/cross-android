@@ -26,9 +26,29 @@ class CrossNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val runtime = (application as? CrossApplication)?.runtime ?: return
-        if (!runtime.rules.isAllowed(sbn.packageName)) return
+        if (!runtime.rules.isAllowed(sbn.packageName) || !isForwardable(sbn, runtime)) {
+            actions.remove(sbn.key)
+            removeForwardedNotification(sbn.key, runtime)
+            return
+        }
         forwardedNotificationIDs += sbn.key
         forwardNotification(sbn, runtime)
+    }
+
+    private fun isForwardable(sbn: StatusBarNotification, runtime: com.cross.app.CrossRuntime): Boolean {
+        val notification = sbn.notification
+        val extras = notification.extras
+        return NotificationForwardingPolicy.isForwardable(
+            NotificationMetadata(
+                packageName = sbn.packageName,
+                ownPackageName = runtime.appContext.packageName,
+                isGroupSummary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0,
+                isMediaTransport = notification.category == Notification.CATEGORY_TRANSPORT ||
+                    extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true,
+                isOngoingService = notification.category == Notification.CATEGORY_SERVICE &&
+                    notification.flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE) != 0,
+            ),
+        )
     }
 
     private fun forwardNotification(sbn: StatusBarNotification, runtime: com.cross.app.CrossRuntime) {
@@ -61,25 +81,26 @@ class CrossNotificationListenerService : NotificationListenerService() {
         actions.remove(sbn.key)
         val runtime = (application as? CrossApplication)?.runtime
         runtime?.media?.onNotificationRemoved(sbn.packageName)
-        if (forwardedNotificationIDs.remove(sbn.key)) {
-            runtime ?: return
-            runtime.ble.send(
-                ProtocolMessage(
-                    MessageType.NOTIFICATION_REMOVED,
-                    payloadJson = ProtocolMessage.payload("notification_id" to sbn.key),
-                ),
-            )
-            Log.d(TAG, "Removed notification ${sbn.key} from watch")
-        }
+        if (runtime != null) removeForwardedNotification(sbn.key, runtime)
     }
 
-    /** Sends the active notification IDs so the watch can discard entries removed while disconnected. */
+    private fun removeForwardedNotification(notificationID: String, runtime: com.cross.app.CrossRuntime) {
+        if (!forwardedNotificationIDs.remove(notificationID)) return
+        runtime.ble.send(
+            ProtocolMessage(
+                MessageType.NOTIFICATION_REMOVED,
+                payloadJson = ProtocolMessage.payload("notification_id" to notificationID),
+            ),
+        )
+        Log.d(TAG, "Removed notification $notificationID from watch")
+    }
+
+    /** Sends active IDs and current notification payloads so the watch recovers missed notifications. */
     fun syncActiveNotificationIDs() {
         val runtime = (application as? CrossApplication)?.runtime ?: return
-        val activeIDs = activeNotifications.orEmpty()
-            .filter { runtime.rules.isAllowed(it.packageName) }
-            .map { it.key }
-            .toSet()
+        val active = queryActiveNotifications() ?: return
+        val forwardable = active.filter { runtime.rules.isAllowed(it.packageName) && isForwardable(it, runtime) }
+        val activeIDs = forwardable.map { it.key }.toSet()
         forwardedNotificationIDs.retainAll(activeIDs)
         runtime.ble.send(
             ProtocolMessage(
@@ -89,13 +110,29 @@ class CrossNotificationListenerService : NotificationListenerService() {
                 ),
             ),
         )
+        forwardable.forEach { notification ->
+            forwardedNotificationIDs += notification.key
+            forwardNotification(notification, runtime)
+        }
+        Log.d(TAG, "Synchronized active notifications count=${forwardable.size}")
     }
 
     fun performAction(payloadJson: String): Boolean {
         val payload = JSONObject(payloadJson)
         val eventId = payload.optString("notification_id", payload.optString("eventId"))
         val index = payload.optString("action_id").toIntOrNull() ?: payload.optInt("index", -1)
-        val action = actions[eventId]?.getOrNull(index) ?: return false
+        val runtime = (application as? CrossApplication)?.runtime ?: return false
+        val active = queryActiveNotifications()?.firstOrNull { notification ->
+            notification.key == eventId && runtime.rules.isAllowed(notification.packageName) && isForwardable(notification, runtime)
+        } ?: run {
+            Log.w(TAG, "Ignoring action for inactive or non-forwardable notification $eventId")
+            return false
+        }
+        val available = actions[eventId] ?: active.notification.actions?.toList().orEmpty().also {
+            actions[eventId] = it
+            Log.d(TAG, "Rebuilt actions for active notification $eventId count=${it.size}")
+        }
+        val action = available.getOrNull(index) ?: return false
         val reply = payload.optString("reply", "")
         return runCatching {
             val intent = Intent()
@@ -107,6 +144,12 @@ class CrossNotificationListenerService : NotificationListenerService() {
             false
         }
     }
+
+    private fun queryActiveNotifications(): List<StatusBarNotification>? = runCatching {
+        activeNotifications.orEmpty().toList()
+    }.onFailure {
+        Log.w(TAG, "Unable to read active notifications", it)
+    }.getOrNull()
 
     companion object {
         private const val TAG = "CrossNotifications"
