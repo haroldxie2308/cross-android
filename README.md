@@ -13,17 +13,12 @@ Cross is a private, single-user Android companion for an Apple Watch app. The ph
 ## Setup
 
 1. Install Android Studio with an Android SDK 36 platform and build tools.
-2. Open this `android` directory as an existing Gradle project.
+2. Clone and open this project as an existing Gradle project.
 3. Let Android Studio download the pinned Gradle 8.14.5 distribution and Maven dependencies, then run the `app` configuration on an Android 8.0+ phone or emulator.
 4. Enable Bluetooth. On Android 12+, grant Nearby devices permissions when prompted. On Android 13+, grant notification permission if you want system-facing notification UI.
 5. Open Cross settings and enable its notification listener access. This is a protected system setting and cannot be granted by a normal runtime dialog.
-6. Start BLE in the connection card, then launch the Apple Watch Cross companion and pair/connect from the watch side.
-
-The generated debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
-
-## Scripts
-
-`./build.sh` builds `assembleDebug`; `./test.sh` runs `testDebugUnitTest`; `./run.sh` builds, installs with `adb`, and launches the app. Windows users can use `build.bat`, `test.bat`, and `run.bat`. The checked-in Gradle wrapper provisions the pinned Gradle 8.14.5 distribution from `gradle/wrapper/gradle-wrapper.properties`.
+6. You can optionally grant Health Connect permission so health data can be synced to other apps such as Google Fit.
+7. Start BLE in the connection card, then launch the Apple Watch Cross companion and pair/connect from the watch side.
 
 ## BLE and JSON protocol
 
@@ -41,7 +36,7 @@ Supported types are `hello`, `notification`, `notification_action`, `media_state
 
 ## Feature notes
 
-- Notifications default to allowed and can be explicitly allowed/blocked from Overview → Manage notification rules. Cross discovers launchable installed apps and uses their package names internally; no package-name entry field is exposed. Posted events include package, title, text, timestamp, and action metadata. Action buttons and `RemoteInput` replies are executed through the original app's `PendingIntent` when Android exposes them.
+- Notifications default to allowed and can be explicitly allowed/blocked from Overview -> Manage notification rules. Cross discovers launchable installed apps and uses their package names internally; no package-name entry field is exposed. Posted events include package, title, text, timestamp, and action metadata. Action buttons and `RemoteInput` replies are executed through the original app's `PendingIntent` when Android exposes them.
 - Media control is watch-led: commands arrive from Apple Watch, Android executes them through `MediaSessionManager`/the active `MediaController`, and the phone pushes authoritative metadata, playback state, position, and duration back to the watch. Android only exposes active sessions after notification-listener/media access is available; some OEM media apps expose incomplete metadata.
 - Health data is pushed from the watch in a daily snapshot and stored durably in a private `SharedPreferences` repository with steps, heart-rate, active energy, and sleep minutes. Android Overview shows a read-only summary and the watch measurement time; it does not send health data back to the watch. Health Connect is intentionally optional and the current project does not request Health Connect records.
 - The Android Find surface only sends a watch haptic request. The watch can send an explicit `target=phone` request when its own “Ring phone” action is used; ringtone behavior follows the phone's system ringtone and OEM audio policy.
@@ -55,13 +50,3 @@ Supported types are `hello`, `notification`, `notification_action`, `media_state
 - Notification listener access is powerful system access and must be enabled manually. Apps may omit notification actions, redact content, or refuse a `PendingIntent` reply.
 - MediaSessionManager returns only sessions visible to the current listener permission and may return no session when a player is paused or killed.
 - `targetSdk 36` and Android edge-to-edge/OEM policy can change system bar insets; Compose window-size adaptation is implemented, but device-specific fold posture behavior should be verified on Samsung hardware.
-
-## Verification report
-
-Verification completed in this workspace:
-
-- Project files, manifest, package name, SDK levels, permissions, service declarations, protocol implementation, scripts, and JVM tests are present under `android/`.
-- Unit coverage includes large UTF-8 chunk round trips, malformed frame rejection, JSON envelope round trips, supported protocol names, and allow/block/default notification behavior.
-- `./gradlew testDebugUnitTest` passes all 5 JVM tests.
-- `./gradlew assembleDebug` passes and produces `app/build/outputs/apk/debug/app-debug.apk`.
-- Device installation/runtime verification still requires an Android device or emulator with Bluetooth hardware; `adb` is not available in this shell.
