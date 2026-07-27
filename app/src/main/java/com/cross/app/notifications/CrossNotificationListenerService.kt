@@ -26,6 +26,7 @@ class CrossNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val runtime = (application as? CrossApplication)?.runtime ?: return
+        if (isMediaTransport(sbn)) runtime.media.refresh()
         if (!runtime.rules.isAllowed(sbn.packageName) || !isForwardable(sbn, runtime)) {
             actions.remove(sbn.key)
             removeForwardedNotification(sbn.key, runtime)
@@ -43,8 +44,7 @@ class CrossNotificationListenerService : NotificationListenerService() {
                 packageName = sbn.packageName,
                 ownPackageName = runtime.appContext.packageName,
                 isGroupSummary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0,
-                isMediaTransport = notification.category == Notification.CATEGORY_TRANSPORT ||
-                    extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true,
+                isMediaTransport = isMediaTransport(sbn),
                 isOngoingService = notification.category == Notification.CATEGORY_SERVICE &&
                     notification.flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE) != 0,
             ),
@@ -80,8 +80,14 @@ class CrossNotificationListenerService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         actions.remove(sbn.key)
         val runtime = (application as? CrossApplication)?.runtime
-        runtime?.media?.onNotificationRemoved(sbn.packageName)
+        if (isMediaTransport(sbn)) runtime?.media?.onNotificationRemoved(sbn.packageName)
         if (runtime != null) removeForwardedNotification(sbn.key, runtime)
+    }
+
+    private fun isMediaTransport(sbn: StatusBarNotification): Boolean {
+        val notification = sbn.notification
+        return notification.category == Notification.CATEGORY_TRANSPORT ||
+            notification.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true
     }
 
     private fun removeForwardedNotification(notificationID: String, runtime: com.cross.app.CrossRuntime) {
