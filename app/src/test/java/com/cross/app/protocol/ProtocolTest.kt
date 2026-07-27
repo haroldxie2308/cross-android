@@ -42,5 +42,19 @@ class ProtocolTest {
     }
 
     @Test
+    fun automaticAckRequiresNonAckWithRequestId() {
+        val request = ProtocolMessage(MessageType.PING, id = "request-1")
+        val missingRequestId = ProtocolMessage.fromJson("{\"type\":\"ping\"}")
+        val incomingAck = ProtocolMessage.fromJson(
+            "{\"type\":\"ack\",\"request_id\":\"ack-1\",\"ack_for\":\"request-1\"}",
+        )
+
+        assertEquals(true, ProtocolMessage.shouldAutomaticallyAck(request))
+        assertEquals(false, ProtocolMessage.shouldAutomaticallyAck(missingRequestId))
+        assertEquals(false, ProtocolMessage.shouldAutomaticallyAck(incomingAck))
+        assertEquals("request-1", JSONObject(ProtocolMessage.ack(request.id).toJson()).getString("ack_for"))
+    }
+
+    @Test
     fun allProtocolTypesHaveWireNames() = MessageType.entries.forEach { assertEquals(it, MessageType.fromWireName(it.wireName)) }
 }

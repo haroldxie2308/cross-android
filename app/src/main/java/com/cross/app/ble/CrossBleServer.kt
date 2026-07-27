@@ -194,7 +194,9 @@ class CrossBleServer(private val context: Context) {
                 val message = ProtocolMessage.fromJson(complete.toString(StandardCharsets.UTF_8))
                 Log.d(TAG, "RX ${message.type.wireName} ${message.id}")
                 onMessage?.invoke(message, device)
-                send(ProtocolMessage.ack(message.id))
+                if (ProtocolMessage.shouldAutomaticallyAck(message)) {
+                    send(ProtocolMessage.ack(message.id))
+                }
             }.onFailure { Log.w(TAG, "Malformed Cross frame", it) }
         }
 

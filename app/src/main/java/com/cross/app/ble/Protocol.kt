@@ -41,7 +41,7 @@ data class ProtocolMessage(
             .put("type", type.wireName)
             .put("request_id", id)
             .put("timestamp_ms", timestampMs)
-            .also { root -> addTypedPayload(root, payload) }
+            .also { root -> addTypedPayload(root, payload, ackFor) }
             .toString()
     }
 
@@ -50,7 +50,7 @@ data class ProtocolMessage(
         fun fromJson(json: String): ProtocolMessage {
             val root = JSONObject(json)
             val type = MessageType.fromWireName(root.getString("type")) ?: error("Unsupported Cross message type")
-            val id = root.optString("request_id", root.optString("id", UUID.randomUUID().toString()))
+            val id = root.optString("request_id", root.optString("id", "")).takeIf { it.isNotBlank() } ?: ""
             val payload = extractTypedPayload(root, type)
             val ackFor = if (type == MessageType.ACK) {
                 root.optString("ack_for", root.optString("for")).takeIf { it.isNotBlank() }
@@ -60,6 +60,10 @@ data class ProtocolMessage(
             }
             return ProtocolMessage(type, id, payload, root.optLong("timestamp_ms", System.currentTimeMillis()), ackFor)
         }
+
+        /** Incoming ACKs are terminal; other messages need a real request ID to be acknowledged. */
+        fun shouldAutomaticallyAck(message: ProtocolMessage): Boolean =
+            message.type != MessageType.ACK && message.id.isNotBlank()
 
         /** Builds an ACK with an explicit correlation target and a successful result by default. */
         fun ack(ackFor: String, success: Boolean = true, error: String? = null): ProtocolMessage = ProtocolMessage(
@@ -75,7 +79,7 @@ data class ProtocolMessage(
             values.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
         }.toString()
 
-        private fun addTypedPayload(root: JSONObject, payload: JSONObject) {
+        private fun addTypedPayload(root: JSONObject, payload: JSONObject, ackFor: String?) {
             when (MessageType.fromWireName(root.getString("type"))) {
                 MessageType.NOTIFICATION -> root.put("notification", payload)
                 MessageType.NOTIFICATION_REMOVED, MessageType.NOTIFICATION_SYNC -> copyIfPresent(payload, root, "notification_id", "notification_ids")
