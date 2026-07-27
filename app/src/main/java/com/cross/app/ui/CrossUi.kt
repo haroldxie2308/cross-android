@@ -161,10 +161,33 @@ private fun HealthCard(snapshot: HealthSnapshot) {
             Text("Health summary", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text("${snapshot.steps} steps  •  ${snapshot.heartRate?.let { "$it bpm" } ?: "No heart rate"}")
             Text("Sleep ${snapshot.sleepMinutes / 60}h ${snapshot.sleepMinutes % 60}m  •  ${snapshot.activeEnergyKcal?.let { "%.0f kcal".format(it) } ?: "No energy"}", style = MaterialTheme.typography.bodySmall)
+            healthMetricLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            sleepStageLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            snapshot.exerciseMinutes?.let { Text("Exercise $it min", style = MaterialTheme.typography.bodySmall) }
             Text(snapshot.measuredAtMs?.let { "Last synced from ${snapshot.source} • ${formatHealthTimestamp(it)}" } ?: "Waiting for Apple Watch health sync", style = MaterialTheme.typography.labelSmall)
         }
     }
 }
+
+private fun healthMetricLine(snapshot: HealthSnapshot): String? = buildList {
+    snapshot.restingHeartRateBpm?.let { add("Resting $it bpm") }
+    snapshot.heartRateVariabilityMs?.let { add("HRV ${formatCompact(it)} ms") }
+    snapshot.respiratoryRateBpm?.let { add("Resp ${formatCompact(it)}/min") }
+    snapshot.oxygenSaturationPercent?.let { add("O₂ ${formatCompact(it)}%") }
+    snapshot.distanceMeters?.let { add("Distance ${formatDistance(it)}") }
+    snapshot.flightsClimbed?.let { add("Flights ${formatCompact(it)}") }
+}.takeIf { it.isNotEmpty() }?.joinToString("  •  ")
+
+private fun sleepStageLine(snapshot: HealthSnapshot): String? = buildList {
+    snapshot.sleepAwakeMinutes?.let { add("Awake ${it}m") }
+    snapshot.sleepCoreMinutes?.let { add("Core ${it}m") }
+    snapshot.sleepDeepMinutes?.let { add("Deep ${it}m") }
+    snapshot.sleepRemMinutes?.let { add("REM ${it}m") }
+}.takeIf { it.isNotEmpty() }?.joinToString("  •  ")
+
+private fun formatCompact(value: Double): String = if (value % 1.0 == 0.0) "%.0f".format(value) else "%.1f".format(value)
+
+private fun formatDistance(meters: Double): String = if (meters >= 1_000.0) "%.1f km".format(meters / 1_000.0) else "${formatCompact(meters)} m"
 
 private fun formatHealthTimestamp(measuredAtMs: Long): String = runCatching {
     DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.getDefault()).format(

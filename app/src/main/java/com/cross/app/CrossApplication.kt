@@ -74,19 +74,7 @@ class CrossRuntime(context: Application) {
     }
 
     private fun storeHealthSnapshot(payloadJson: String) {
-        val payload = JSONObject(payloadJson)
-        val measuredAtMs = payload.optLong("measured_at_ms", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
-        health.replace(
-            com.cross.app.health.HealthSnapshot(
-                day = Instant.ofEpochMilli(measuredAtMs).atZone(ZoneId.systemDefault()).toLocalDate().toString(),
-                steps = payload.optDouble("steps", 0.0).toInt(),
-                heartRate = payload.optDouble("average_heart_rate_bpm", Double.NaN).takeUnless { it.isNaN() }?.toInt(),
-                sleepMinutes = payload.optDouble("sleep_minutes", 0.0).toInt(),
-                activeEnergyKcal = payload.optDouble("active_energy_kcal", Double.NaN).takeUnless { it.isNaN() },
-                source = "Apple Watch",
-                measuredAtMs = measuredAtMs,
-            ),
-        )
+        health.replace(parseHealthSnapshot(payloadJson))
         syncLatestHealthToHealthConnect()
     }
 
@@ -121,4 +109,33 @@ class CrossRuntime(context: Application) {
     private companion object {
         const val KEY_BLE_ENABLED = "ble_enabled"
     }
+}
+
+/** Parses both the original health payload and the optional fields sent by newer watch clients. */
+internal fun parseHealthSnapshot(payloadJson: String, nowMs: Long = System.currentTimeMillis()): com.cross.app.health.HealthSnapshot {
+    val payload = JSONObject(payloadJson)
+    val measuredAtMs = payload.optLong("measured_at_ms", 0L).takeIf { it > 0L } ?: nowMs
+    fun optionalDouble(key: String): Double? =
+        if (!payload.has(key) || payload.isNull(key)) null else payload.optDouble(key, Double.NaN).takeUnless { it.isNaN() }
+
+    return com.cross.app.health.HealthSnapshot(
+        day = Instant.ofEpochMilli(measuredAtMs).atZone(ZoneId.systemDefault()).toLocalDate().toString(),
+        steps = payload.optDouble("steps", 0.0).toInt(),
+        heartRate = optionalDouble("average_heart_rate_bpm")?.toInt(),
+        sleepMinutes = payload.optDouble("sleep_minutes", 0.0).toInt(),
+        activeEnergyKcal = optionalDouble("active_energy_kcal"),
+        source = "Apple Watch",
+        measuredAtMs = measuredAtMs,
+        restingHeartRateBpm = optionalDouble("resting_heart_rate_bpm")?.toInt(),
+        heartRateVariabilityMs = optionalDouble("heart_rate_variability_ms"),
+        respiratoryRateBpm = optionalDouble("respiratory_rate_bpm"),
+        oxygenSaturationPercent = optionalDouble("oxygen_saturation_percent"),
+        distanceMeters = optionalDouble("distance_meters"),
+        flightsClimbed = optionalDouble("flights_climbed"),
+        exerciseMinutes = optionalDouble("exercise_minutes")?.toInt(),
+        sleepAwakeMinutes = optionalDouble("sleep_awake_minutes")?.toInt(),
+        sleepCoreMinutes = optionalDouble("sleep_core_minutes")?.toInt(),
+        sleepDeepMinutes = optionalDouble("sleep_deep_minutes")?.toInt(),
+        sleepRemMinutes = optionalDouble("sleep_rem_minutes")?.toInt(),
+    )
 }

@@ -6,12 +6,20 @@ import android.util.Log
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
+import androidx.health.connect.client.records.DistanceRecord
+import androidx.health.connect.client.records.FloorsClimbedRecord
 import androidx.health.connect.client.records.HeartRateRecord
+import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
+import androidx.health.connect.client.records.OxygenSaturationRecord
+import androidx.health.connect.client.records.RespiratoryRateRecord
+import androidx.health.connect.client.records.RestingHeartRateRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.units.Energy
+import androidx.health.connect.client.units.meters
+import androidx.health.connect.client.units.percent
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -100,6 +108,70 @@ class HealthConnectRepository(context: Context) {
                 )
             }
         }
+        snapshot.restingHeartRateBpm?.takeIf { it > 0 }?.let { bpm ->
+            if (WRITE_RESTING_HEART_RATE in granted) {
+                records += RestingHeartRateRecord(
+                    time = end,
+                    zoneOffset = offsetAtEnd,
+                    beatsPerMinute = bpm.toLong(),
+                    metadata = metadata("resting-heart-rate", snapshot.day, version),
+                )
+            }
+        }
+        snapshot.heartRateVariabilityMs?.takeIf { it in 1.0..200.0 }?.let { hrv ->
+            if (WRITE_HEART_RATE_VARIABILITY in granted) {
+                records += HeartRateVariabilityRmssdRecord(
+                    time = end,
+                    zoneOffset = offsetAtEnd,
+                    heartRateVariabilityMillis = hrv,
+                    metadata = metadata("heart-rate-variability", snapshot.day, version),
+                )
+            }
+        }
+        snapshot.respiratoryRateBpm?.takeIf { it > 0.0 }?.let { rate ->
+            if (WRITE_RESPIRATORY_RATE in granted) {
+                records += RespiratoryRateRecord(
+                    time = end,
+                    zoneOffset = offsetAtEnd,
+                    rate = rate,
+                    metadata = metadata("respiratory-rate", snapshot.day, version),
+                )
+            }
+        }
+        snapshot.oxygenSaturationPercent?.takeIf { it > 0.0 && it <= 100.0 }?.let { percentage ->
+            if (WRITE_OXYGEN_SATURATION in granted) {
+                records += OxygenSaturationRecord(
+                    time = end,
+                    zoneOffset = offsetAtEnd,
+                    percentage = percentage.percent,
+                    metadata = metadata("oxygen-saturation", snapshot.day, version),
+                )
+            }
+        }
+        snapshot.distanceMeters?.takeIf { it > 0.0 }?.let { distance ->
+            if (WRITE_DISTANCE in granted) {
+                records += DistanceRecord(
+                    startTime = dayStart,
+                    startZoneOffset = offsetAtStart,
+                    endTime = end,
+                    endZoneOffset = offsetAtEnd,
+                    distance = distance.meters,
+                    metadata = metadata("distance", snapshot.day, version),
+                )
+            }
+        }
+        snapshot.flightsClimbed?.takeIf { it > 0.0 }?.let { floors ->
+            if (WRITE_FLOORS_CLIMBED in granted) {
+                records += FloorsClimbedRecord(
+                    startTime = dayStart,
+                    startZoneOffset = offsetAtStart,
+                    endTime = end,
+                    endZoneOffset = offsetAtEnd,
+                    floors = floors,
+                    metadata = metadata("flights-climbed", snapshot.day, version),
+                )
+            }
+        }
         return records
     }
 
@@ -114,12 +186,24 @@ class HealthConnectRepository(context: Context) {
         const val WRITE_HEART_RATE = "android.permission.health.WRITE_HEART_RATE"
         const val WRITE_SLEEP = "android.permission.health.WRITE_SLEEP"
         const val WRITE_ACTIVE_CALORIES = "android.permission.health.WRITE_ACTIVE_CALORIES_BURNED"
+        const val WRITE_RESTING_HEART_RATE = "android.permission.health.WRITE_RESTING_HEART_RATE"
+        const val WRITE_HEART_RATE_VARIABILITY = "android.permission.health.WRITE_HEART_RATE_VARIABILITY"
+        const val WRITE_RESPIRATORY_RATE = "android.permission.health.WRITE_RESPIRATORY_RATE"
+        const val WRITE_OXYGEN_SATURATION = "android.permission.health.WRITE_OXYGEN_SATURATION"
+        const val WRITE_DISTANCE = "android.permission.health.WRITE_DISTANCE"
+        const val WRITE_FLOORS_CLIMBED = "android.permission.health.WRITE_FLOORS_CLIMBED"
 
         val WRITE_PERMISSIONS: Set<String> = setOf(
             HealthPermission.getWritePermission(StepsRecord::class),
             HealthPermission.getWritePermission(HeartRateRecord::class),
             HealthPermission.getWritePermission(SleepSessionRecord::class),
             HealthPermission.getWritePermission(ActiveCaloriesBurnedRecord::class),
+            HealthPermission.getWritePermission(RestingHeartRateRecord::class),
+            HealthPermission.getWritePermission(HeartRateVariabilityRmssdRecord::class),
+            HealthPermission.getWritePermission(RespiratoryRateRecord::class),
+            HealthPermission.getWritePermission(OxygenSaturationRecord::class),
+            HealthPermission.getWritePermission(DistanceRecord::class),
+            HealthPermission.getWritePermission(FloorsClimbedRecord::class),
         )
 
         private const val TAG = "HealthConnect"
