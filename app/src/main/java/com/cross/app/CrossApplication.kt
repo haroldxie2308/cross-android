@@ -49,7 +49,7 @@ class CrossRuntime(context: Application) {
                 com.cross.app.ble.MessageType.NOTIFICATION_SYNC_REQUEST -> com.cross.app.notifications.CrossNotificationListenerService.syncActiveNotificationIDs()
                 com.cross.app.ble.MessageType.HEALTH_SNAPSHOT -> storeHealthSnapshot(message.payloadJson)
                 com.cross.app.ble.MessageType.FIND_DEVICE -> handleFindDevice(message.payloadJson)
-                com.cross.app.ble.MessageType.PING -> transport.send(com.cross.app.ble.ProtocolMessage(com.cross.app.ble.MessageType.ACK, payloadJson = com.cross.app.ble.ProtocolMessage.payload("for" to message.id)))
+                com.cross.app.ble.MessageType.PING -> transport.send(com.cross.app.ble.ProtocolMessage.ack(message.id))
                 else -> Unit
             }
         }

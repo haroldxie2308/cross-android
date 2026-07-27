@@ -3,6 +3,7 @@ package com.cross.app.protocol
 import com.cross.app.ble.MessageType
 import com.cross.app.ble.ProtocolMessage
 import org.junit.Assert.assertEquals
+import org.json.JSONObject
 import org.junit.Test
 
 /** JVM coverage for the stable JSON envelope and all supported wire names. */
@@ -14,6 +15,30 @@ class ProtocolTest {
         assertEquals(original.type, decoded.type)
         assertEquals(original.id, decoded.id)
         assertEquals("next", org.json.JSONObject(decoded.payloadJson).getString("command"))
+    }
+
+    @Test
+    fun ackRoundTripsWithCorrelationAndResult() {
+        val original = ProtocolMessage.ack("request-42", success = false, error = "unsupported")
+        val encoded = JSONObject(original.toJson())
+        val decoded = ProtocolMessage.fromJson(original.toJson())
+
+        assertEquals("request-42", encoded.getString("ack_for"))
+        assertEquals(false, encoded.getBoolean("success"))
+        assertEquals("request-42", decoded.ackFor)
+        assertEquals(false, JSONObject(decoded.payloadJson).getBoolean("success"))
+        assertEquals("unsupported", JSONObject(decoded.payloadJson).getString("error"))
+    }
+
+    @Test
+    fun legacyAckForFieldIsAcceptedAndNormalized() {
+        val decoded = ProtocolMessage.fromJson(
+            "{\"type\":\"ack\",\"request_id\":\"ack-1\",\"for\":\"request-legacy\",\"success\":true}",
+        )
+
+        assertEquals("request-legacy", decoded.ackFor)
+        assertEquals("request-legacy", JSONObject(decoded.payloadJson).getString("ack_for"))
+        assertEquals("request-legacy", JSONObject(ProtocolMessage.ack(decoded.ackFor!!).toJson()).getString("ack_for"))
     }
 
     @Test

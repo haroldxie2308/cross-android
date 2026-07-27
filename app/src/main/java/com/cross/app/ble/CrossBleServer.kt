@@ -95,6 +95,7 @@ class CrossBleServer(private val context: Context) {
         notificationsEnabled = false
         notificationInFlight = false
         pendingNotifications.clear()
+        reassembler.reset()
         _connection.value = Connection(Status.STOPPED)
         Log.i(TAG, "GATT server stopped")
     }
@@ -158,6 +159,7 @@ class CrossBleServer(private val context: Context) {
             Log.i(TAG, "GATT ${device.address} state=$newState status=$status")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connectedDevice = device
+                reassembler.reset()
                 notificationsEnabled = false
                 notificationInFlight = false
                 pendingNotifications.clear()
@@ -165,6 +167,7 @@ class CrossBleServer(private val context: Context) {
                 send(ProtocolMessage(MessageType.HELLO, payloadJson = ProtocolMessage.payload("device_id" to "android", "device_name" to "Cross Android", "app_version" to "1.0", "capabilities" to listOf("notifications", "media", "volume", "health", "find_device"))))
             } else if (connectedDevice?.address == device.address) {
                 connectedDevice = null
+                reassembler.reset()
                 notificationsEnabled = false
                 notificationInFlight = false
                 pendingNotifications.clear()
@@ -191,7 +194,7 @@ class CrossBleServer(private val context: Context) {
                 val message = ProtocolMessage.fromJson(complete.toString(StandardCharsets.UTF_8))
                 Log.d(TAG, "RX ${message.type.wireName} ${message.id}")
                 onMessage?.invoke(message, device)
-                send(ProtocolMessage(MessageType.ACK, payloadJson = ProtocolMessage.payload("for" to message.id)))
+                send(ProtocolMessage.ack(message.id))
             }.onFailure { Log.w(TAG, "Malformed Cross frame", it) }
         }
 

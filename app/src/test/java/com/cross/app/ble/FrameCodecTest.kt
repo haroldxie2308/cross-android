@@ -27,6 +27,58 @@ class FrameCodecTest {
     }
 
     @Test
+    fun rejectsUnreasonableChunkCountAndPayloadSize() {
+        val tooManyChunks = JSONObject()
+            .put("frame_id", "malformed")
+            .put("chunk_index", 0)
+            .put("chunk_count", 10_000)
+            .put("payload", "")
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+        val oversizedPayload = JSONObject()
+            .put("frame_id", "malformed")
+            .put("chunk_index", 0)
+            .put("chunk_count", 1)
+            .put("payload", Base64.getEncoder().encodeToString(ByteArray(49)))
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+
+        val reassembler = FrameCodec.Reassembler()
+        assertEquals(null, reassembler.accept(tooManyChunks))
+        assertEquals(null, reassembler.accept(oversizedPayload))
+    }
+
+    @Test
+    fun expiresIncompleteFrameBeforeAcceptingNewData() {
+        var now = 0L
+        val message = ProtocolMessage(MessageType.NOTIFICATION, id = "expiring", payloadJson = ProtocolMessage.payload("text" to "hello"))
+        val frames = FrameCodec.encode(message, chunkSize = 17)
+        val reassembler = FrameCodec.Reassembler(nowMs = { now }, timeoutMs = 1_000)
+
+        assertTrue(frames.size > 1)
+        assertEquals(null, reassembler.accept(frames.first()))
+        now = 1_001
+        assertEquals(null, reassembler.accept(frames[1]))
+        var result: ByteArray? = null
+        frames.drop(2).forEach { result = reassembler.accept(it) ?: result }
+        result = reassembler.accept(frames.first()) ?: result
+        assertEquals(message.toJson(), result!!.toString(StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun resetDropsIncompleteFrame() {
+        val message = ProtocolMessage(MessageType.NOTIFICATION, id = "reset", payloadJson = ProtocolMessage.payload("text" to "hello"))
+        val frames = FrameCodec.encode(message, chunkSize = 17)
+        val reassembler = FrameCodec.Reassembler()
+
+        assertEquals(null, reassembler.accept(frames.first()))
+        reassembler.reset()
+        var result: ByteArray? = null
+        frames.forEach { result = reassembler.accept(it) ?: result }
+        assertEquals(message.toJson(), result!!.toString(StandardCharsets.UTF_8))
+    }
+
+    @Test
     fun defaultFramesStayWithinWatchRawSliceLimit() {
         val message = ProtocolMessage(
             MessageType.NOTIFICATION,

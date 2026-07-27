@@ -31,6 +31,7 @@ data class ProtocolMessage(
     val id: String = UUID.randomUUID().toString(),
     val payloadJson: String = "{}",
     val timestampMs: Long = System.currentTimeMillis(),
+    val ackFor: String? = null,
 ) {
     /** Encodes the message using the envelope consumed by the Swift watch client. */
     fun toJson(): String {
@@ -51,8 +52,24 @@ data class ProtocolMessage(
             val type = MessageType.fromWireName(root.getString("type")) ?: error("Unsupported Cross message type")
             val id = root.optString("request_id", root.optString("id", UUID.randomUUID().toString()))
             val payload = extractTypedPayload(root, type)
-            return ProtocolMessage(type, id, payload, root.optLong("timestamp_ms", System.currentTimeMillis()))
+            val ackFor = if (type == MessageType.ACK) {
+                root.optString("ack_for", root.optString("for")).takeIf { it.isNotBlank() }
+                    ?: error("ACK is missing ack_for")
+            } else {
+                null
+            }
+            return ProtocolMessage(type, id, payload, root.optLong("timestamp_ms", System.currentTimeMillis()), ackFor)
         }
+
+        /** Builds an ACK with an explicit correlation target and a successful result by default. */
+        fun ack(ackFor: String, success: Boolean = true, error: String? = null): ProtocolMessage = ProtocolMessage(
+            type = MessageType.ACK,
+            payloadJson = JSONObject().apply {
+                put("success", success)
+                if (error != null) put("error", error)
+            }.toString(),
+            ackFor = ackFor,
+        )
 
         fun payload(vararg values: Pair<String, Any?>): String = JSONObject().apply {
             values.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
@@ -69,7 +86,13 @@ data class ProtocolMessage(
                 MessageType.MEDIA_COMMAND -> copyIfPresent(payload, root, "command")
                 MessageType.FIND_DEVICE -> copyIfPresent(payload, root, "target", "duration_ms")
                 MessageType.PING -> copyIfPresent(payload, root, "nonce")
-                MessageType.ACK -> copyIfPresent(payload, root, "success", "error")
+                MessageType.ACK -> {
+                    val correlationId = ackFor ?: payload.optString("ack_for", payload.optString("for")).takeIf { it.isNotBlank() }
+                        ?: error("ACK is missing ackFor")
+                    root.put("ack_for", correlationId)
+                    root.put("success", if (payload.has("success") && !payload.isNull("success")) payload.getBoolean("success") else true)
+                    copyIfPresent(payload, root, "error")
+                }
                 MessageType.HELLO -> copyIfPresent(payload, root, "device_id", "device_name", "app_version", "capabilities")
                 null -> Unit
             }
@@ -80,8 +103,13 @@ data class ProtocolMessage(
                 MessageType.NOTIFICATION -> root.optJSONObject("notification")
                 MessageType.MEDIA_STATE -> root.optJSONObject("media_state")
                 MessageType.HEALTH_SNAPSHOT -> root.optJSONObject("health_snapshot")
+                MessageType.ACK -> JSONObject().also { target ->
+                    val correlationId = root.optString("ack_for", root.optString("for"))
+                    if (correlationId.isNotBlank()) target.put("ack_for", correlationId)
+                    copyIfPresent(root, target, "success", "error")
+                }
                 else -> JSONObject().also { target ->
-                    copyIfPresent(root, target, "notification_id", "notification_ids", "action_id", "reply", "command", "target", "duration_ms", "nonce", "success", "error", "device_id", "device_name", "app_version", "capabilities")
+                    copyIfPresent(root, target, "notification_id", "notification_ids", "action_id", "reply", "command", "target", "duration_ms", "nonce", "device_id", "device_name", "app_version", "capabilities")
                 }
             }
             return (payload ?: JSONObject()).toString()
@@ -98,36 +126,69 @@ object FrameCodec {
     // Keep the raw slice aligned with CrossFrameCodec.maxChunkDataBytes on watchOS.
     // The JSON envelope and base64 expansion must fit in common BLE notifications.
     private const val DEFAULT_CHUNK_SIZE = 48
+    private const val MAX_MESSAGE_BYTES = 64 * 1024
+    private const val MAX_CHUNK_COUNT = (MAX_MESSAGE_BYTES + DEFAULT_CHUNK_SIZE - 1) / DEFAULT_CHUNK_SIZE
+    private const val MAX_FRAME_ENVELOPE_BYTES = 1024
+    private const val DEFAULT_REASSEMBLY_TIMEOUT_MS = 5_000L
 
     data class Frame(val messageId: String, val index: Int, val total: Int, val data: ByteArray)
 
-    class Reassembler {
+    class Reassembler(
+        private val nowMs: () -> Long = { System.currentTimeMillis() },
+        private val timeoutMs: Long = DEFAULT_REASSEMBLY_TIMEOUT_MS,
+    ) {
         private var messageId: String? = null
         private var total = 0
         private val parts = mutableMapOf<Int, ByteArray>()
+        private var payloadBytes = 0
+        private var startedAtMs: Long? = null
+
+        init {
+            require(timeoutMs > 0) { "timeoutMs must be positive" }
+        }
 
         fun accept(frameBytes: ByteArray): ByteArray? {
             val frame = decodeFrame(frameBytes) ?: return null
+            val now = nowMs()
+            if (messageId != null && startedAtMs != null && now - startedAtMs!! >= timeoutMs) reset()
             if (messageId != frame.messageId || total != frame.total) {
+                reset()
                 messageId = frame.messageId
                 total = frame.total
-                parts.clear()
+                startedAtMs = now
             }
             if (parts.containsKey(frame.index)) return null
+            if (payloadBytes + frame.data.size > MAX_MESSAGE_BYTES) {
+                reset()
+                return null
+            }
             parts[frame.index] = frame.data
+            payloadBytes += frame.data.size
             if (parts.size != total || (0 until total).any { it !in parts }) return null
-            val result = parts.toSortedMap().values.fold(ByteArray(0)) { acc, bytes -> acc + bytes }
-            messageId = null
-            parts.clear()
-            total = 0
+            val result = ByteArray(payloadBytes)
+            var offset = 0
+            parts.toSortedMap().values.forEach { bytes ->
+                bytes.copyInto(result, offset)
+                offset += bytes.size
+            }
+            reset()
             return result
+        }
+
+        /** Drops any incomplete frame so a new BLE connection can start cleanly. */
+        fun reset() {
+            messageId = null
+            total = 0
+            payloadBytes = 0
+            startedAtMs = null
+            parts.clear()
         }
     }
 
     fun encode(message: ProtocolMessage, chunkSize: Int = DEFAULT_CHUNK_SIZE): List<ByteArray> {
-        require(chunkSize > 0) { "chunkSize must be positive" }
+        require(chunkSize in 1..DEFAULT_CHUNK_SIZE) { "chunkSize must be between 1 and $DEFAULT_CHUNK_SIZE bytes" }
         val bytes = message.toJson().toByteArray(StandardCharsets.UTF_8)
-        require(bytes.size <= 64 * 1024) { "Cross message is too large" }
+        require(bytes.size <= MAX_MESSAGE_BYTES) { "Cross message is too large" }
         val count = maxOf(1, (bytes.size + chunkSize - 1) / chunkSize)
         return (0 until count).map { index ->
             val start = index * chunkSize
@@ -144,12 +205,13 @@ object FrameCodec {
 
     private fun decodeFrame(bytes: ByteArray): Frame? {
         return runCatching {
+            if (bytes.size > MAX_FRAME_ENVELOPE_BYTES) return@runCatching null
             val root = JSONObject(bytes.toString(StandardCharsets.UTF_8))
             val id = root.getString("frame_id")
             val index = root.getInt("chunk_index")
             val total = root.getInt("chunk_count")
             val data = Base64.getDecoder().decode(root.getString("payload"))
-            if (id.isBlank() || total < 1 || index !in 0 until total) return@runCatching null
+            if (id.isBlank() || total !in 1..MAX_CHUNK_COUNT || index !in 0 until total || data.size > DEFAULT_CHUNK_SIZE) return@runCatching null
             Frame(id, index, total, data)
         }.getOrNull()
     }
