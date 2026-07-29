@@ -1,29 +1,35 @@
 package com.cross.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,20 +40,32 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.isSystemInDarkTheme
+import android.os.Build
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cross.app.CrossViewModel
 import com.cross.app.ble.CrossBleServer
@@ -60,33 +78,105 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+private val CrossLightColors = lightColorScheme(
+    primary = Color(0xFF356859),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFB9EFD0),
+    onPrimaryContainer = Color(0xFF002117),
+    secondary = Color(0xFF4F6758),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFD1E8D7),
+    onSecondaryContainer = Color(0xFF0C1F13),
+    tertiary = Color(0xFF3D6372),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFC1E9FA),
+    onTertiaryContainer = Color(0xFF001F29),
+    background = Color(0xFFF8FBF8),
+    onBackground = Color(0xFF191D1A),
+    surface = Color(0xFFF8FBF8),
+    onSurface = Color(0xFF191D1A),
+    surfaceVariant = Color(0xFFDDE8DF),
+    onSurfaceVariant = Color(0xFF414943),
+    outline = Color(0xFF717A73),
+    error = Color(0xFFBA1A1A),
+    errorContainer = Color(0xFFFFDAD6),
+    onErrorContainer = Color(0xFF410002),
+)
+
+private val CrossDarkColors = darkColorScheme(
+    primary = Color(0xFF9BD0B6),
+    onPrimary = Color(0xFF003827),
+    primaryContainer = Color(0xFF1E513C),
+    onPrimaryContainer = Color(0xFFB9EFD0),
+    secondary = Color(0xFFB5CCBA),
+    onSecondary = Color(0xFF203529),
+    secondaryContainer = Color(0xFF364B3D),
+    onSecondaryContainer = Color(0xFFD1E8D7),
+    tertiary = Color(0xFFA5CDDD),
+    onTertiary = Color(0xFF073542),
+    tertiaryContainer = Color(0xFF244C59),
+    onTertiaryContainer = Color(0xFFC1E9FA),
+    background = Color(0xFF101411),
+    onBackground = Color(0xFFE1E3DF),
+    surface = Color(0xFF101411),
+    onSurface = Color(0xFFE1E3DF),
+    surfaceVariant = Color(0xFF414943),
+    onSurfaceVariant = Color(0xFFC1CAC1),
+    outline = Color(0xFF8B948C),
+    error = Color(0xFFFFB4AB),
+    errorContainer = Color(0xFF93000A),
+    onErrorContainer = Color(0xFFFFDAD6),
+)
+
+private val CrossShapes = androidx.compose.material3.Shapes(
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(28.dp),
+)
+
+private val CrossTypography = Typography().run {
+    copy(
+        titleLarge = titleLarge.copy(fontWeight = FontWeight.SemiBold),
+        titleMedium = titleMedium.copy(fontWeight = FontWeight.SemiBold),
+        bodyLarge = bodyLarge.copy(lineHeight = 24.sp),
+    )
+}
+
+private val PagePadding = 20.dp
+private val CardPadding = 20.dp
+
 /** Material 3 theme tuned for quiet, high-contrast companion controls. */
 @Composable
 fun CrossTheme(content: @Composable () -> Unit) {
     val darkTheme = isSystemInDarkTheme()
-    val colors = if (darkTheme) {
-        androidx.compose.material3.darkColorScheme(
-            primary = Color(0xFF9BD0B6),
-            secondary = Color(0xFFA8D9C0),
-            surface = Color(0xFF101411),
-            background = Color(0xFF101411),
-        )
-    } else {
-        androidx.compose.material3.lightColorScheme(
-            primary = Color(0xFF356859),
-            secondary = Color(0xFF5A8A75),
-            surface = Color(0xFFF7F9F7),
-        )
+    val context = LocalContext.current
+    val colors = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && darkTheme -> dynamicDarkColorScheme(context)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> dynamicLightColorScheme(context)
+        darkTheme -> CrossDarkColors
+        else -> CrossLightColors
     }
-    MaterialTheme(colorScheme = colors, content = content)
+    MaterialTheme(
+        colorScheme = colors,
+        shapes = CrossShapes,
+        typography = CrossTypography,
+        content = content,
+    )
 }
 
 /** Responsive overview: adaptive cards flow into columns on normal and foldable widths. */
 @Composable
 fun HomeScreen(windowSize: WindowSizeClass, connection: CrossBleServer.Connection, media: MediaState, health: HealthSnapshot, viewModel: CrossViewModel, requestPermissions: () -> Unit, openNotificationRules: () -> Unit, openSettings: () -> Unit) {
-    val expanded = windowSize.widthSizeClass == WindowWidthSizeClass.Expanded
+    val useRail = windowSize.widthSizeClass != WindowWidthSizeClass.Compact
+    val columns = if (windowSize.widthSizeClass == WindowWidthSizeClass.Compact) 1 else 2
     val cards: @Composable () -> Unit = {
-        LazyVerticalGrid(columns = GridCells.Adaptive(minSize = 300.dp), contentPadding = PaddingValues(20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columns),
+            contentPadding = PaddingValues(horizontal = PagePadding, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
             item { ConnectionCard(connection, viewModel, requestPermissions) }
             item { NotificationCard(openNotificationRules) }
             item { NowPlayingCard(media) }
@@ -94,13 +184,21 @@ fun HomeScreen(windowSize: WindowSizeClass, connection: CrossBleServer.Connectio
             item { FindDeviceCard(viewModel) }
         }
     }
-    if (expanded) {
-        Row(Modifier.fillMaxSize()) {
-            NavigationRail { NavigationRailItem(selected = true, onClick = {}, icon = { Icon(Icons.Default.Bluetooth, null) }, label = { Text("Overview") }); NavigationRailItem(selected = false, onClick = openSettings, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") }) }
-            Column(Modifier.fillMaxSize()) { TopBar("Cross"); cards() }
+    if (useRail) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Row(Modifier.fillMaxSize()) {
+                AppNavigationRail(settingsSelected = false, onOverview = {}, onSettings = openSettings)
+                Column(Modifier.fillMaxSize()) {
+                    TopBar("Cross")
+                    cards()
+                }
+            }
         }
     } else {
-        Scaffold(topBar = { TopBar("Cross") }, bottomBar = { NavigationBar(windowInsets = WindowInsets.navigationBars) { NavigationBarItem(selected = true, onClick = {}, icon = { Icon(Icons.Default.Bluetooth, null) }, label = { Text("Overview") }); NavigationBarItem(selected = false, onClick = openSettings, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") }) } }) { padding ->
+        Scaffold(
+            topBar = { TopBar("Cross") },
+            bottomBar = { AppNavigationBar(settingsSelected = false, onOverview = {}, onSettings = openSettings) },
+        ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) { cards() }
         }
     }
@@ -108,20 +206,135 @@ fun HomeScreen(windowSize: WindowSizeClass, connection: CrossBleServer.Connectio
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun TopBar(title: String) { TopAppBar(title = { Text(title, fontWeight = FontWeight.SemiBold) }) }
+private fun TopBar(title: String, onBack: (() -> Unit)? = null) {
+    TopAppBar(
+        title = { Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) },
+        navigationIcon = onBack?.let { callback ->
+            @Composable {
+                IconButton(onClick = callback) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+            }
+        } ?: {},
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
+    )
+}
+
+@Composable
+private fun AppNavigationRail(settingsSelected: Boolean, onOverview: () -> Unit, onSettings: () -> Unit) {
+    NavigationRail(
+        modifier = Modifier.padding(vertical = 12.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        NavigationRailItem(
+            selected = !settingsSelected,
+            onClick = onOverview,
+            icon = { Icon(Icons.Default.Bluetooth, contentDescription = null) },
+            label = { Text("Overview") },
+        )
+        NavigationRailItem(
+            selected = settingsSelected,
+            onClick = onSettings,
+            icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+            label = { Text("Settings") },
+        )
+    }
+}
+
+@Composable
+private fun AppNavigationBar(settingsSelected: Boolean, onOverview: () -> Unit, onSettings: () -> Unit) {
+    NavigationBar {
+        NavigationBarItem(
+            selected = !settingsSelected,
+            onClick = onOverview,
+            icon = { Icon(Icons.Default.Bluetooth, contentDescription = null) },
+            label = { Text("Overview") },
+        )
+        NavigationBarItem(
+            selected = settingsSelected,
+            onClick = onSettings,
+            icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+            label = { Text("Settings") },
+        )
+    }
+}
+
+@Composable
+private fun CardHeader(icon: androidx.compose.ui.graphics.vector.ImageVector, iconDescription: String, title: String, supporting: String? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            shape = MaterialTheme.shapes.small,
+        ) {
+            Icon(icon, contentDescription = iconDescription, modifier = Modifier.padding(10.dp).size(20.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            supporting?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, supporting: String? = null) {
+    Column(
+        modifier = Modifier.semantics { heading() },
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        supporting?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+}
+
+@Composable
+private fun StatusPill(text: String, containerColor: Color, contentColor: Color) {
+    Surface(color = containerColor, contentColor = contentColor, shape = MaterialTheme.shapes.small) {
+        Text(text, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+    }
+}
 
 @Composable
 private fun ConnectionCard(connection: CrossBleServer.Connection, viewModel: CrossViewModel, requestPermissions: () -> Unit) {
     val active = connection.status == CrossBleServer.Status.CONNECTED
-    Card(colors = CardDefaults.cardColors(containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)) {
-        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(Icons.Default.Bluetooth, "Bluetooth", tint = MaterialTheme.colorScheme.primary)
-            Text("Apple Watch connection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(connectionLabel(connection))
-            connection.address?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (connection.status == CrossBleServer.Status.STOPPED || connection.status == CrossBleServer.Status.ERROR) Button(onClick = requestPermissions) { Text("Start BLE") } else OutlinedButton(onClick = viewModel::stopBle) { Text("Stop") }
-                if (connection.status == CrossBleServer.Status.ADVERTISING) Text("Advertising Cross service", style = MaterialTheme.typography.labelMedium, modifier = Modifier.align(Alignment.CenterVertically))
+    val statusColors = when (connection.status) {
+        CrossBleServer.Status.CONNECTED -> MaterialTheme.colorScheme.primary to MaterialTheme.colorScheme.onPrimary
+        CrossBleServer.Status.ADVERTISING -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+        CrossBleServer.Status.STARTING -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+        CrossBleServer.Status.ERROR -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+        CrossBleServer.Status.STOPPED -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            CardHeader(Icons.Default.Bluetooth, "Bluetooth", "Apple Watch connection", "Cross companion transport")
+            StatusPill(connectionLabel(connection), statusColors.first, statusColors.second)
+            connection.address?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (connection.status == CrossBleServer.Status.STOPPED || connection.status == CrossBleServer.Status.ERROR) {
+                    Button(onClick = requestPermissions) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Start BLE")
+                    }
+                } else {
+                    OutlinedButton(onClick = viewModel::stopBle) {
+                        Icon(Icons.Default.StopCircle, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Stop")
+                    }
+                }
+                if (connection.status == CrossBleServer.Status.ADVERTISING) {
+                    Text("Advertising Cross service", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
@@ -137,34 +350,54 @@ private fun connectionLabel(value: CrossBleServer.Connection): String = when (va
 
 @Composable
 private fun NotificationCard(openNotificationRules: () -> Unit) {
-    Card { Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { Icon(Icons.Default.Notifications, "Notifications", tint = MaterialTheme.colorScheme.primary); Text("Notification rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold); Text("Choose which installed apps can forward notifications and actions to your watch."); Button(onClick = openNotificationRules) { Text("Manage notification rules") } } }
+    Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            CardHeader(Icons.Default.Notifications, "Notifications", "Notification rules", "Control forwarding to your watch")
+            Text("Choose which installed apps can forward notifications and actions to your watch.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(onClick = openNotificationRules, modifier = Modifier.fillMaxWidth()) { Text("Manage notification rules") }
+        }
+    }
 }
 
 @Composable
 private fun NowPlayingCard(media: MediaState) {
-    Card {
-        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Default.MusicNote, "Now playing", tint = MaterialTheme.colorScheme.primary)
-            Text("Phone media status", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(media.title, fontWeight = FontWeight.SemiBold)
-            Text(media.artist.ifBlank { media.packageName ?: "No active media session" }, style = MaterialTheme.typography.bodySmall)
-            Text(if (media.isPlaying) "Playing on phone" else "Paused on phone", style = MaterialTheme.typography.labelSmall)
+    Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            CardHeader(Icons.Default.MusicNote, "Now playing", "Phone media status")
+            Text(media.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                media.artist.ifBlank { media.packageName ?: "No active media session" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            StatusPill(
+                text = if (media.isPlaying) "Playing on phone" else "Paused on phone",
+                containerColor = if (media.isPlaying) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                contentColor = if (media.isPlaying) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
 private fun HealthCard(snapshot: HealthSnapshot) {
-    Card {
-        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Default.HealthAndSafety, "Health", tint = MaterialTheme.colorScheme.primary)
-            Text("Health summary", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            CardHeader(Icons.Default.HealthAndSafety, "Health", "Health summary", "Latest data from your watch")
             Text("${snapshot.steps} steps  •  ${snapshot.heartRate?.let { "$it bpm" } ?: "No heart rate"}")
-            Text("Sleep ${snapshot.sleepMinutes / 60}h ${snapshot.sleepMinutes % 60}m  •  ${snapshot.activeEnergyKcal?.let { "%.0f kcal".format(it) } ?: "No energy"}", style = MaterialTheme.typography.bodySmall)
-            healthMetricLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            sleepStageLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            snapshot.exerciseMinutes?.let { Text("Exercise $it min", style = MaterialTheme.typography.bodySmall) }
-            Text(snapshot.measuredAtMs?.let { "Last synced from ${snapshot.source} • ${formatHealthTimestamp(it)}" } ?: "Waiting for Apple Watch health sync", style = MaterialTheme.typography.labelSmall)
+            Text(
+                "Sleep ${snapshot.sleepMinutes / 60}h ${snapshot.sleepMinutes % 60}m  •  ${snapshot.activeEnergyKcal?.let { "%.0f kcal".format(it) } ?: "No energy"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            healthMetricLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            sleepStageLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            snapshot.exerciseMinutes?.let { Text("Exercise $it min", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Text(
+                snapshot.measuredAtMs?.let { "Last synced from ${snapshot.source} • ${formatHealthTimestamp(it)}" } ?: "Waiting for Apple Watch health sync",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -197,44 +430,65 @@ private fun formatHealthTimestamp(measuredAtMs: Long): String = runCatching {
 
 @Composable
 private fun FindDeviceCard(viewModel: CrossViewModel) {
-    Card { Column(Modifier.padding(18.dp)) { Button(onClick = viewModel::sendFindDevice) { Text("Find watch") } } }
+    Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(CardPadding)) {
+            Button(onClick = viewModel::sendFindDevice, modifier = Modifier.fillMaxWidth()) { Text("Find watch") }
+        }
+    }
 }
 
 /** Settings route for platform permissions and special access only. */
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, requestPermissions: () -> Unit, requestHealthConnectPermissions: () -> Unit, openOverview: () -> Unit) {
-    val expanded = windowSize.widthSizeClass == WindowWidthSizeClass.Expanded
+    val useRail = windowSize.widthSizeClass != WindowWidthSizeClass.Compact
     val settingsContent: @Composable (PaddingValues) -> Unit = { padding ->
-        LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize().padding(padding)) {
-            item { Text("Permissions", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = PagePadding, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.fillMaxSize().padding(padding),
+        ) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = requestPermissions) { Text("Request Bluetooth") }
-                    OutlinedButton(onClick = { viewModel.openNotificationAccess(viewModel.runtime.appContext) }) { Text("Notification access") }
-                    OutlinedButton(onClick = requestHealthConnectPermissions) { Text("Health data access") }
+                SectionHeader("Permissions")
+            }
+            item {
+                Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = requestPermissions, modifier = Modifier.fillMaxWidth()) {
+                            Text("Request Bluetooth")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.openNotificationAccess(viewModel.runtime.appContext) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Notification access")
+                        }
+                        OutlinedButton(
+                            onClick = requestHealthConnectPermissions,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Health data access")
+                        }
+                    }
                 }
             }
         }
     }
-    if (expanded) {
-        Row(Modifier.fillMaxSize()) {
-            NavigationRail {
-                NavigationRailItem(selected = false, onClick = openOverview, icon = { Icon(Icons.Default.Bluetooth, null) }, label = { Text("Overview") })
-                NavigationRailItem(selected = true, onClick = {}, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") })
-            }
-            Column(Modifier.fillMaxSize()) {
-                TopBar("Settings")
-                settingsContent(PaddingValues())
+    if (useRail) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Row(Modifier.fillMaxSize()) {
+                AppNavigationRail(settingsSelected = true, onOverview = openOverview, onSettings = {})
+                Column(Modifier.fillMaxSize()) {
+                    TopBar("Settings")
+                    settingsContent(PaddingValues())
+                }
             }
         }
     } else {
-        Scaffold(topBar = { TopBar("Settings") }, bottomBar = {
-            NavigationBar(windowInsets = WindowInsets.navigationBars) {
-                NavigationBarItem(selected = false, onClick = openOverview, icon = { Icon(Icons.Default.Bluetooth, null) }, label = { Text("Overview") })
-                NavigationBarItem(selected = true, onClick = {}, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") })
-            }
-        }) { padding -> settingsContent(padding) }
+        Scaffold(
+            topBar = { TopBar("Settings") },
+            bottomBar = { AppNavigationBar(settingsSelected = true, onOverview = openOverview, onSettings = {}) },
+        ) { padding -> settingsContent(padding) }
     }
 }
 
@@ -249,22 +503,40 @@ fun NotificationRulesScreen(viewModel: CrossViewModel, onBack: () -> Unit) {
     val savedPackages = rules.map { it.packageName }.toSet()
     val discoveredPackages = installedApps.map { it.packageName }.toSet()
     val savedOnly = rules.filter { it.packageName !in discoveredPackages }
-    Scaffold(topBar = { TopAppBar(title = { Text("Notification rules") }, navigationIcon = { IconButton(onClick = onBack) { Text("‹") } }) }) { padding ->
-        LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize().padding(padding)) {
-            item { Text("Installed apps", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
-            item { Text("${installedApps.size} apps discovered. New apps are allowed by default until you block them.", style = MaterialTheme.typography.bodySmall) }
+    Scaffold(topBar = { TopBar("Notification rules", onBack = onBack) }) { padding ->
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = PagePadding, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize().padding(padding),
+        ) {
+            item {
+                SectionHeader(
+                    "Installed apps",
+                    "${installedApps.size} apps discovered. New apps are allowed by default until you block them.",
+                )
+            }
             items(installedApps, key = { it.packageName }) { app ->
                 NotificationRuleRow(app.label, app.packageName, rules.firstOrNull { it.packageName == app.packageName }?.allowed ?: true, viewModel)
             }
             if (savedOnly.isNotEmpty()) {
-                item { HorizontalDivider() }
-                item { Text("Saved rules for unavailable apps", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+                item {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    SectionHeader("Saved rules for unavailable apps")
+                }
                 items(savedOnly, key = { it.packageName }) { rule ->
                     NotificationRuleRow(rule.packageName, rule.packageName, rule.allowed, viewModel)
                 }
             }
             if (installedApps.isEmpty() && savedPackages.isEmpty()) {
-                item { Text("No launchable installed apps were found.", style = MaterialTheme.typography.bodySmall) }
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.padding(CardPadding), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(12.dp))
+                            Text("No launchable installed apps were found.", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
             }
         }
     }
@@ -272,11 +544,28 @@ fun NotificationRulesScreen(viewModel: CrossViewModel, onBack: () -> Unit) {
 
 @Composable
 private fun NotificationRuleRow(label: String, packageName: String, allowed: Boolean, viewModel: CrossViewModel) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(label)
-            Text(packageName, style = MaterialTheme.typography.bodySmall)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Text(packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = allowed,
+                onCheckedChange = { viewModel.runtime.rules.setAllowed(packageName, it) },
+                thumbContent = if (allowed) {
+                    { Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else {
+                    null
+                },
+            )
         }
-        Switch(checked = allowed, onCheckedChange = { viewModel.runtime.rules.setAllowed(packageName, it) })
     }
 }
