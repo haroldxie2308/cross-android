@@ -30,10 +30,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -62,6 +64,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -69,7 +73,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cross.app.CrossViewModel
 import com.cross.app.ble.CrossBleServer
-import com.cross.app.health.HealthSnapshot
+import com.cross.app.health.HealthSyncBatch
+import com.cross.app.health.HealthSyncStatus
 import com.cross.app.media.MediaState
 import com.cross.app.notifications.InstalledNotificationApp
 import com.cross.app.notifications.InstalledNotificationAppDiscovery
@@ -147,6 +152,7 @@ private val CardPadding = 20.dp
 
 /** Material 3 theme tuned for quiet, high-contrast companion controls. */
 @Composable
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 fun CrossTheme(content: @Composable () -> Unit) {
     val darkTheme = isSystemInDarkTheme()
     val context = LocalContext.current
@@ -158,6 +164,7 @@ fun CrossTheme(content: @Composable () -> Unit) {
     }
     MaterialTheme(
         colorScheme = colors,
+        motionScheme = MotionScheme.expressive(),
         shapes = CrossShapes,
         typography = CrossTypography,
         content = content,
@@ -166,7 +173,7 @@ fun CrossTheme(content: @Composable () -> Unit) {
 
 /** Responsive overview: adaptive cards flow into columns on normal and foldable widths. */
 @Composable
-fun HomeScreen(windowSize: WindowSizeClass, connection: CrossBleServer.Connection, media: MediaState, health: HealthSnapshot, viewModel: CrossViewModel, requestPermissions: () -> Unit, openNotificationRules: () -> Unit, openSettings: () -> Unit) {
+fun HomeScreen(windowSize: WindowSizeClass, connection: CrossBleServer.Connection, media: MediaState, health: HealthSyncBatch?, healthStatus: HealthSyncStatus, viewModel: CrossViewModel, requestPermissions: () -> Unit, openNotificationRules: () -> Unit, openSettings: () -> Unit) {
     val useRail = windowSize.widthSizeClass != WindowWidthSizeClass.Compact
     val columns = if (windowSize.widthSizeClass == WindowWidthSizeClass.Compact) 1 else 2
     val cards: @Composable () -> Unit = {
@@ -180,7 +187,7 @@ fun HomeScreen(windowSize: WindowSizeClass, connection: CrossBleServer.Connectio
             item { ConnectionCard(connection, viewModel, requestPermissions) }
             item { NotificationCard(openNotificationRules) }
             item { NowPlayingCard(media) }
-            item { HealthCard(health) }
+            item { HealthCard(health, healthStatus) }
             item { FindDeviceCard(viewModel) }
         }
     }
@@ -290,7 +297,12 @@ private fun SectionHeader(title: String, supporting: String? = null) {
 
 @Composable
 private fun StatusPill(text: String, containerColor: Color, contentColor: Color) {
-    Surface(color = containerColor, contentColor = contentColor, shape = MaterialTheme.shapes.small) {
+    Surface(
+        color = containerColor,
+        contentColor = contentColor,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
         Text(text, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
     }
 }
@@ -380,53 +392,78 @@ private fun NowPlayingCard(media: MediaState) {
 }
 
 @Composable
-private fun HealthCard(snapshot: HealthSnapshot) {
+private fun HealthCard(batch: HealthSyncBatch?, status: HealthSyncStatus) {
     Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            CardHeader(Icons.Default.HealthAndSafety, "Health", "Health summary", "Latest data from your watch")
-            Text("${snapshot.steps} steps  •  ${snapshot.heartRate?.let { "$it bpm" } ?: "No heart rate"}")
-            Text(
-                "Sleep ${snapshot.sleepMinutes / 60}h ${snapshot.sleepMinutes % 60}m  •  ${snapshot.activeEnergyKcal?.let { "%.0f kcal".format(it) } ?: "No energy"}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            healthMetricLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            sleepStageLine(snapshot)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            snapshot.exerciseMinutes?.let { Text("Exercise $it min", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            Text(
-                snapshot.measuredAtMs?.let { "Last synced from ${snapshot.source} • ${formatHealthTimestamp(it)}" } ?: "Waiting for Apple Watch health sync",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            CardHeader(Icons.Default.HealthAndSafety, "Health", "Health Connect sync", "Exact sleep stages and workout sessions")
+            val colors = healthStatusColors(status)
+            StatusPill(healthStatusLabel(status), colors.first, colors.second)
+            Text(healthStatusDetail(status), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (batch == null) {
+                Text("Waiting for Apple Watch health sessions", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                Text("${batch.sleepSessions.size} sleep sessions  •  ${batch.workouts.size} workouts")
+                val totalDurationMs = batch.workouts.sumOf { it.durationMs }
+                val energySamples = batch.workouts.mapNotNull { it.activeEnergyKcal }
+                val energyLabel = if (energySamples.isEmpty()) "No energy data" else "${formatCompact(energySamples.sum())} kcal"
+                Text(
+                    "Workout duration ${formatDuration(totalDurationMs)}  •  $energyLabel",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (batch.deleted.isNotEmpty()) {
+                    Text("${batch.deleted.size} deletions included", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(
+                    "Watch generation ${formatHealthTimestamp(batch.generationMs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
 
-private fun healthMetricLine(snapshot: HealthSnapshot): String? = buildList {
-    snapshot.restingHeartRateBpm?.let { add("Resting $it bpm") }
-    snapshot.heartRateVariabilityMs?.let { add("HRV ${formatCompact(it)} ms") }
-    snapshot.respiratoryRateBpm?.let { add("Resp ${formatCompact(it)}/min") }
-    snapshot.oxygenSaturationPercent?.let { add("O₂ ${formatCompact(it)}%") }
-    snapshot.distanceMeters?.let { add("Distance ${formatDistance(it)}") }
-    snapshot.flightsClimbed?.let { add("Flights ${formatCompact(it)}") }
-}.takeIf { it.isNotEmpty() }?.joinToString("  •  ")
+@Composable
+private fun healthStatusColors(status: HealthSyncStatus): Pair<Color, Color> = when (status) {
+    HealthSyncStatus.Checking, HealthSyncStatus.Ready, is HealthSyncStatus.Syncing ->
+        MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+    is HealthSyncStatus.Synced -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+    is HealthSyncStatus.PermissionRequired -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+    is HealthSyncStatus.Unavailable, is HealthSyncStatus.Failed -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+}
 
-private fun sleepStageLine(snapshot: HealthSnapshot): String? = buildList {
-    snapshot.sleepAwakeMinutes?.let { add("Awake ${it}m") }
-    snapshot.sleepCoreMinutes?.let { add("Core ${it}m") }
-    snapshot.sleepDeepMinutes?.let { add("Deep ${it}m") }
-    snapshot.sleepRemMinutes?.let { add("REM ${it}m") }
-}.takeIf { it.isNotEmpty() }?.joinToString("  •  ")
+private fun healthStatusLabel(status: HealthSyncStatus): String = when (status) {
+    HealthSyncStatus.Checking -> "Checking Health Connect"
+    HealthSyncStatus.Ready -> "Health Connect ready"
+    is HealthSyncStatus.Unavailable -> "Health Connect unavailable"
+    is HealthSyncStatus.PermissionRequired -> "Health permissions needed"
+    is HealthSyncStatus.Syncing -> "Syncing health sessions"
+    is HealthSyncStatus.Synced -> "Health sessions synced"
+    is HealthSyncStatus.Failed -> "Health sync failed"
+}
+
+private fun healthStatusDetail(status: HealthSyncStatus): String = when (status) {
+    HealthSyncStatus.Checking -> "Cross is checking provider availability and permissions."
+    HealthSyncStatus.Ready -> "Health Connect can accept Apple Watch sessions."
+    is HealthSyncStatus.Unavailable -> status.message
+    is HealthSyncStatus.PermissionRequired -> "Grant sleep, exercise, active calories, and distance access in Settings."
+    is HealthSyncStatus.Syncing -> "Writing generation ${formatHealthTimestamp(status.generationMs)}."
+    is HealthSyncStatus.Synced -> "Stored ${status.sleepSessionCount} sleep and ${status.workoutCount} workout sessions; applied ${status.deletionCount} deletions."
+    is HealthSyncStatus.Failed -> status.message
+}
 
 private fun formatCompact(value: Double): String = if (value % 1.0 == 0.0) "%.0f".format(value) else "%.1f".format(value)
 
-private fun formatDistance(meters: Double): String = if (meters >= 1_000.0) "%.1f km".format(meters / 1_000.0) else "${formatCompact(meters)} m"
+private fun formatDuration(durationMs: Long): String {
+    val minutes = durationMs / 60_000L
+    return if (minutes >= 60L) "${minutes / 60L}h ${minutes % 60L}m" else "${minutes}m"
+}
 
-private fun formatHealthTimestamp(measuredAtMs: Long): String = runCatching {
+private fun formatHealthTimestamp(measuredAtMs: Long): String =
     DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.getDefault()).format(
         Instant.ofEpochMilli(measuredAtMs).atZone(ZoneId.systemDefault()),
     )
-}.getOrDefault("just now")
 
 @Composable
 private fun FindDeviceCard(viewModel: CrossViewModel) {
@@ -442,6 +479,7 @@ private fun FindDeviceCard(viewModel: CrossViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, requestPermissions: () -> Unit, requestHealthConnectPermissions: () -> Unit, openOverview: () -> Unit) {
     val useRail = windowSize.widthSizeClass != WindowWidthSizeClass.Compact
+    val healthStatus by viewModel.runtime.healthConnect.status.collectAsStateWithLifecycle()
     val settingsContent: @Composable (PaddingValues) -> Unit = { padding ->
         LazyColumn(
             contentPadding = PaddingValues(horizontal = PagePadding, vertical = 16.dp),
@@ -466,9 +504,13 @@ fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, reque
                         OutlinedButton(
                             onClick = requestHealthConnectPermissions,
                             modifier = Modifier.fillMaxWidth(),
+                            enabled = healthStatus !is HealthSyncStatus.Unavailable,
                         ) {
-                            Text("Health data access")
+                            Text(if (healthStatus is HealthSyncStatus.PermissionRequired) "Grant health data access" else "Review health data access")
                         }
+                        val colors = healthStatusColors(healthStatus)
+                        StatusPill(healthStatusLabel(healthStatus), colors.first, colors.second)
+                        Text(healthStatusDetail(healthStatus), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

@@ -1,7 +1,6 @@
 package com.cross.app
 
 import android.Manifest
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -49,7 +48,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.runtime.syncLatestHealthToHealthConnect()
+        viewModel.runtime.syncPendingHealthToHealthConnect()
     }
 }
 
@@ -61,6 +60,9 @@ private fun CrossRoot(viewModel: CrossViewModel) {
     val navController = rememberNavController()
     val windowSize = calculateWindowSizeClass(context as ComponentActivity)
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { viewModel.refreshPermissions(); viewModel.startBle() }
+    val healthPermissions = rememberLauncherForActivityResult(viewModel.runtime.healthConnect.permissionRequestContract()) {
+        viewModel.runtime.syncPendingHealthToHealthConnect()
+    }
     val requestPermissions: () -> Unit = {
         val requested = buildList {
             if (Build.VERSION.SDK_INT >= 31) {
@@ -73,25 +75,16 @@ private fun CrossRoot(viewModel: CrossViewModel) {
         if (requested.isNotEmpty()) permissions.launch(requested.toTypedArray()) else { viewModel.refreshPermissions(); viewModel.startBle() }
     }
     val requestHealthConnectPermissions: () -> Unit = {
-        val permissionIntent = viewModel.runtime.healthConnect.createPermissionManagementIntent()
-        val fallbackIntent = viewModel.runtime.healthConnect.createManageDataIntent()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                permissionIntent.resolveActivity(context.packageManager) != null
-            ) {
-                context.startActivity(permissionIntent)
-            } else {
-                context.startActivity(fallbackIntent)
-            }
-        } catch (_: ActivityNotFoundException) {
-            context.startActivity(fallbackIntent)
-        } catch (_: SecurityException) {
-            context.startActivity(fallbackIntent)
+        if (viewModel.runtime.healthConnect.isAvailable) {
+            healthPermissions.launch(com.cross.app.health.HealthConnectRepository.WRITE_PERMISSIONS)
+        } else {
+            viewModel.runtime.syncPendingHealthToHealthConnect()
         }
     }
     val connection by viewModel.runtime.ble.connection.collectAsStateWithLifecycle()
     val media by viewModel.runtime.media.state.collectAsStateWithLifecycle()
-    val health by viewModel.runtime.health.snapshot.collectAsStateWithLifecycle()
+    val health by viewModel.runtime.health.latest.collectAsStateWithLifecycle()
+    val healthStatus by viewModel.runtime.healthConnect.status.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { viewModel.refreshPermissions(); viewModel.runtime.media.refresh() }
 
     fun openTopLevel(route: String) {
@@ -112,7 +105,7 @@ private fun CrossRoot(viewModel: CrossViewModel) {
             popExitTransition = { ExitTransition.None },
         ) {
             composable("home") {
-                HomeScreen(windowSize, connection, media, health, viewModel, requestPermissions, openNotificationRules = { navController.navigate("notification_rules") }, openSettings = { openTopLevel("settings") })
+                HomeScreen(windowSize, connection, media, health, healthStatus, viewModel, requestPermissions, openNotificationRules = { navController.navigate("notification_rules") }, openSettings = { openTopLevel("settings") })
             }
             composable("notification_rules") { NotificationRulesScreen(viewModel, onBack = { navController.popBackStack() }) }
             composable("settings") { SettingsScreen(windowSize, viewModel, requestPermissions, requestHealthConnectPermissions, openOverview = { openTopLevel("home") }) }

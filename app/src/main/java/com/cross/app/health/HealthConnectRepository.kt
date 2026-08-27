@@ -1,212 +1,268 @@
 package com.cross.app.health
 
 import android.content.Context
-import android.content.Intent
-import android.util.Log
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
 import androidx.health.connect.client.records.DistanceRecord
-import androidx.health.connect.client.records.FloorsClimbedRecord
-import androidx.health.connect.client.records.HeartRateRecord
-import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
-import androidx.health.connect.client.records.OxygenSaturationRecord
-import androidx.health.connect.client.records.RespiratoryRateRecord
-import androidx.health.connect.client.records.RestingHeartRateRecord
+import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.Record
 import androidx.health.connect.client.records.SleepSessionRecord
-import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.meters
-import androidx.health.connect.client.units.percent
-import java.time.Duration
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
+import java.time.ZoneOffset
 
-/** Writes watch-originated snapshots into the phone's Health Connect datastore. */
+sealed interface HealthSyncStatus {
+    data object Checking : HealthSyncStatus
+    data object Ready : HealthSyncStatus
+    data class Unavailable(val message: String) : HealthSyncStatus
+    data class PermissionRequired(val missingPermissions: Set<String>) : HealthSyncStatus
+    data class Syncing(val generationMs: Long) : HealthSyncStatus
+    data class Synced(
+        val generationMs: Long,
+        val sleepSessionCount: Int,
+        val workoutCount: Int,
+        val deletionCount: Int,
+    ) : HealthSyncStatus
+    data class Failed(val message: String) : HealthSyncStatus
+}
+
+sealed interface HealthSyncOutcome {
+    data object Completed : HealthSyncOutcome
+    data object Unavailable : HealthSyncOutcome
+    data object PermissionRequired : HealthSyncOutcome
+}
+
+/** Writes lossless watch-originated sessions to Health Connect with retry-safe source identities. */
 class HealthConnectRepository(context: Context) {
     private val appContext = context.applicationContext
+    private val syncMutex = Mutex()
+    private val _status = MutableStateFlow<HealthSyncStatus>(HealthSyncStatus.Checking)
+    val status: StateFlow<HealthSyncStatus> = _status.asStateFlow()
 
     val isAvailable: Boolean
         get() = HealthConnectClient.getSdkStatus(appContext) == HealthConnectClient.SDK_AVAILABLE
 
-    fun createPermissionManagementIntent(): Intent = Intent(ACTION_MANAGE_HEALTH_PERMISSIONS)
-        .putExtra(Intent.EXTRA_PACKAGE_NAME, appContext.packageName)
+    fun permissionRequestContract(): ActivityResultContract<Set<String>, Set<String>> =
+        PermissionController.createRequestPermissionResultContract()
 
-    fun createManageDataIntent(): Intent = HealthConnectClient.getHealthConnectManageDataIntent(appContext)
-
-    suspend fun writeSnapshot(snapshot: HealthSnapshot) {
-        val client = clientOrNull() ?: return
-        runCatching {
-            val granted = client.permissionController.getGrantedPermissions()
-            val records = buildRecords(snapshot, granted)
-            if (records.isNotEmpty()) client.insertRecords(records)
-        }.onFailure { Log.w(TAG, "Could not write watch health snapshot to Health Connect", it) }
+    fun reportImportFailure(error: Exception) {
+        _status.value = HealthSyncStatus.Failed(error.toString())
     }
 
-    private fun clientOrNull(): HealthConnectClient? = if (isAvailable) HealthConnectClient.getOrCreate(appContext) else null
+    suspend fun refreshStatus(batch: HealthSyncBatch?) {
+        val client = availableClientOrUpdateStatus() ?: return
+        val missing = requiredPermissions(batch) - client.permissionController.getGrantedPermissions()
+        _status.value = if (missing.isEmpty()) HealthSyncStatus.Ready else HealthSyncStatus.PermissionRequired(missing)
+    }
 
-    private fun buildRecords(snapshot: HealthSnapshot, granted: Set<String>): List<androidx.health.connect.client.records.Record> {
-        val date = runCatching { LocalDate.parse(snapshot.day) }.getOrElse { LocalDate.now() }
-        val zone = ZoneId.systemDefault()
-        val dayStart = date.atStartOfDay(zone).toInstant()
-        val measuredAt = Instant.ofEpochMilli(snapshot.measuredAtMs ?: System.currentTimeMillis())
-        val now = Instant.now()
-        val end = measuredAt.coerceIn(dayStart.plusSeconds(1), now)
-        val offsetAtStart = zone.rules.getOffset(dayStart)
-        val offsetAtEnd = zone.rules.getOffset(end)
-        val version = (snapshot.measuredAtMs ?: System.currentTimeMillis()).coerceAtLeast(1L)
-        val records = mutableListOf<androidx.health.connect.client.records.Record>()
+    suspend fun sync(batch: HealthSyncBatch): HealthSyncOutcome = syncMutex.withLock {
+        val client = availableClientOrUpdateStatus() ?: return@withLock HealthSyncOutcome.Unavailable
+        val missing = requiredPermissions(batch) - client.permissionController.getGrantedPermissions()
+        if (missing.isNotEmpty()) {
+            _status.value = HealthSyncStatus.PermissionRequired(missing)
+            return@withLock HealthSyncOutcome.PermissionRequired
+        }
 
-        if (snapshot.steps > 0 && WRITE_STEPS in granted) {
-            records += StepsRecord(
-                count = snapshot.steps.toLong(),
-                startTime = dayStart,
-                endTime = end,
-                startZoneOffset = offsetAtStart,
-                endZoneOffset = offsetAtEnd,
-                metadata = metadata("steps", snapshot.day, version),
+        _status.value = HealthSyncStatus.Syncing(batch.generationMs)
+        try {
+            deleteRecords(client, batch.deleted)
+            val records = HealthConnectMapper.records(batch)
+            if (records.isNotEmpty()) client.insertRecords(records)
+            _status.value = HealthSyncStatus.Synced(
+                generationMs = batch.generationMs,
+                sleepSessionCount = batch.sleepSessions.size,
+                workoutCount = batch.workouts.size,
+                deletionCount = batch.deleted.size,
+            )
+            HealthSyncOutcome.Completed
+        } catch (error: SecurityException) {
+            _status.value = HealthSyncStatus.PermissionRequired(requiredPermissions(batch))
+            HealthSyncOutcome.PermissionRequired
+        } catch (error: Exception) {
+            _status.value = HealthSyncStatus.Failed(error.toString())
+            throw error
+        }
+    }
+
+    private fun availableClientOrUpdateStatus(): HealthConnectClient? = when (HealthConnectClient.getSdkStatus(appContext)) {
+        HealthConnectClient.SDK_AVAILABLE -> HealthConnectClient.getOrCreate(appContext)
+        HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> {
+            _status.value = HealthSyncStatus.Unavailable("Health Connect must be installed or updated before health sessions can sync.")
+            null
+        }
+        else -> {
+            _status.value = HealthSyncStatus.Unavailable("Health Connect is not available on this device.")
+            null
+        }
+    }
+
+    private suspend fun deleteRecords(client: HealthConnectClient, deleted: List<DeletedHealthRecord>) {
+        val sleepIds = deleted.filter { it.kind == DeletedHealthRecordKind.SLEEP }.map { HealthConnectMapper.sleepClientRecordId(it.id) }
+        if (sleepIds.isNotEmpty()) {
+            client.deleteRecords(SleepSessionRecord::class, recordIdsList = emptyList(), clientRecordIdsList = sleepIds)
+        }
+        val workoutIds = deleted.filter { it.kind == DeletedHealthRecordKind.WORKOUT }.map { it.id }
+        if (workoutIds.isNotEmpty()) {
+            client.deleteRecords(
+                ExerciseSessionRecord::class,
+                recordIdsList = emptyList(),
+                clientRecordIdsList = workoutIds.map(HealthConnectMapper::workoutClientRecordId),
+            )
+            client.deleteRecords(
+                ActiveCaloriesBurnedRecord::class,
+                recordIdsList = emptyList(),
+                clientRecordIdsList = workoutIds.map(HealthConnectMapper::workoutEnergyClientRecordId),
+            )
+            client.deleteRecords(
+                DistanceRecord::class,
+                recordIdsList = emptyList(),
+                clientRecordIdsList = workoutIds.map(HealthConnectMapper::workoutDistanceClientRecordId),
             )
         }
-        snapshot.heartRate?.takeIf { it > 0 }?.let { bpm ->
-            if (WRITE_HEART_RATE in granted) {
-                val sampleTime = end.minusSeconds(1).coerceAtLeast(dayStart)
-                records += HeartRateRecord(
-                    startTime = sampleTime,
-                    endTime = end,
-                    startZoneOffset = zone.rules.getOffset(sampleTime),
-                    endZoneOffset = offsetAtEnd,
-                    samples = listOf(HeartRateRecord.Sample(time = sampleTime, beatsPerMinute = bpm.toLong())),
-                    metadata = metadata("heart-rate", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.sleepMinutes.takeIf { it > 0 }?.let { minutes ->
-            if (WRITE_SLEEP in granted) {
-                val sleepStart = end.minus(Duration.ofMinutes(minutes.toLong())).coerceAtLeast(dayStart)
-                records += SleepSessionRecord(
-                    startTime = sleepStart,
-                    endTime = end,
-                    startZoneOffset = zone.rules.getOffset(sleepStart),
-                    endZoneOffset = offsetAtEnd,
-                    title = "Apple Watch sleep",
-                    metadata = metadata("sleep", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.activeEnergyKcal?.takeIf { it > 0.0 }?.let { calories ->
-            if (WRITE_ACTIVE_CALORIES in granted) {
-                records += ActiveCaloriesBurnedRecord(
-                    energy = Energy.kilocalories(calories),
-                    startTime = dayStart,
-                    endTime = end,
-                    startZoneOffset = offsetAtStart,
-                    endZoneOffset = offsetAtEnd,
-                    metadata = metadata("active-calories", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.restingHeartRateBpm?.takeIf { it > 0 }?.let { bpm ->
-            if (WRITE_RESTING_HEART_RATE in granted) {
-                records += RestingHeartRateRecord(
-                    time = end,
-                    zoneOffset = offsetAtEnd,
-                    beatsPerMinute = bpm.toLong(),
-                    metadata = metadata("resting-heart-rate", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.heartRateVariabilityMs?.takeIf { it in 1.0..200.0 }?.let { hrv ->
-            if (WRITE_HEART_RATE_VARIABILITY in granted) {
-                records += HeartRateVariabilityRmssdRecord(
-                    time = end,
-                    zoneOffset = offsetAtEnd,
-                    heartRateVariabilityMillis = hrv,
-                    metadata = metadata("heart-rate-variability", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.respiratoryRateBpm?.takeIf { it > 0.0 }?.let { rate ->
-            if (WRITE_RESPIRATORY_RATE in granted) {
-                records += RespiratoryRateRecord(
-                    time = end,
-                    zoneOffset = offsetAtEnd,
-                    rate = rate,
-                    metadata = metadata("respiratory-rate", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.oxygenSaturationPercent?.takeIf { it > 0.0 && it <= 100.0 }?.let { percentage ->
-            if (WRITE_OXYGEN_SATURATION in granted) {
-                records += OxygenSaturationRecord(
-                    time = end,
-                    zoneOffset = offsetAtEnd,
-                    percentage = percentage.percent,
-                    metadata = metadata("oxygen-saturation", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.distanceMeters?.takeIf { it > 0.0 }?.let { distance ->
-            if (WRITE_DISTANCE in granted) {
-                records += DistanceRecord(
-                    startTime = dayStart,
-                    startZoneOffset = offsetAtStart,
-                    endTime = end,
-                    endZoneOffset = offsetAtEnd,
-                    distance = distance.meters,
-                    metadata = metadata("distance", snapshot.day, version),
-                )
-            }
-        }
-        snapshot.flightsClimbed?.takeIf { it > 0.0 }?.let { floors ->
-            if (WRITE_FLOORS_CLIMBED in granted) {
-                records += FloorsClimbedRecord(
-                    startTime = dayStart,
-                    startZoneOffset = offsetAtStart,
-                    endTime = end,
-                    endZoneOffset = offsetAtEnd,
-                    floors = floors,
-                    metadata = metadata("flights-climbed", snapshot.day, version),
-                )
-            }
-        }
-        return records
     }
 
-    private fun metadata(kind: String, day: String, version: Long): Metadata = Metadata.autoRecorded(
-        device = Device(type = Device.TYPE_WATCH),
-        clientRecordId = "cross-watch-$kind-$day",
-        clientRecordVersion = version,
-    )
+    private fun requiredPermissions(batch: HealthSyncBatch?): Set<String> {
+        if (batch == null) return WRITE_PERMISSIONS
+        return buildSet {
+            if (batch.sleepSessions.isNotEmpty() || batch.deleted.any { it.kind == DeletedHealthRecordKind.SLEEP }) add(WRITE_SLEEP)
+            if (batch.workouts.isNotEmpty() || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) add(WRITE_EXERCISE)
+            if (batch.workouts.any { it.activeEnergyKcal != null } || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) add(WRITE_ACTIVE_CALORIES)
+            if (batch.workouts.any { it.distanceMeters != null } || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) add(WRITE_DISTANCE)
+        }
+    }
 
     companion object {
-        const val WRITE_STEPS = "android.permission.health.WRITE_STEPS"
-        const val WRITE_HEART_RATE = "android.permission.health.WRITE_HEART_RATE"
-        const val WRITE_SLEEP = "android.permission.health.WRITE_SLEEP"
-        const val WRITE_ACTIVE_CALORIES = "android.permission.health.WRITE_ACTIVE_CALORIES_BURNED"
-        const val WRITE_RESTING_HEART_RATE = "android.permission.health.WRITE_RESTING_HEART_RATE"
-        const val WRITE_HEART_RATE_VARIABILITY = "android.permission.health.WRITE_HEART_RATE_VARIABILITY"
-        const val WRITE_RESPIRATORY_RATE = "android.permission.health.WRITE_RESPIRATORY_RATE"
-        const val WRITE_OXYGEN_SATURATION = "android.permission.health.WRITE_OXYGEN_SATURATION"
-        const val WRITE_DISTANCE = "android.permission.health.WRITE_DISTANCE"
-        const val WRITE_FLOORS_CLIMBED = "android.permission.health.WRITE_FLOORS_CLIMBED"
-
-        val WRITE_PERMISSIONS: Set<String> = setOf(
-            HealthPermission.getWritePermission(StepsRecord::class),
-            HealthPermission.getWritePermission(HeartRateRecord::class),
-            HealthPermission.getWritePermission(SleepSessionRecord::class),
-            HealthPermission.getWritePermission(ActiveCaloriesBurnedRecord::class),
-            HealthPermission.getWritePermission(RestingHeartRateRecord::class),
-            HealthPermission.getWritePermission(HeartRateVariabilityRmssdRecord::class),
-            HealthPermission.getWritePermission(RespiratoryRateRecord::class),
-            HealthPermission.getWritePermission(OxygenSaturationRecord::class),
-            HealthPermission.getWritePermission(DistanceRecord::class),
-            HealthPermission.getWritePermission(FloorsClimbedRecord::class),
-        )
-
-        private const val TAG = "HealthConnect"
-        private const val ACTION_MANAGE_HEALTH_PERMISSIONS = "android.health.connect.action.MANAGE_HEALTH_PERMISSIONS"
+        val WRITE_SLEEP: String = HealthPermission.getWritePermission(SleepSessionRecord::class)
+        val WRITE_EXERCISE: String = HealthPermission.getWritePermission(ExerciseSessionRecord::class)
+        val WRITE_ACTIVE_CALORIES: String = HealthPermission.getWritePermission(ActiveCaloriesBurnedRecord::class)
+        val WRITE_DISTANCE: String = HealthPermission.getWritePermission(DistanceRecord::class)
+        val WRITE_PERMISSIONS: Set<String> = setOf(WRITE_SLEEP, WRITE_EXERCISE, WRITE_ACTIVE_CALORIES, WRITE_DISTANCE)
     }
+}
+
+/** Pure record mapping kept separate so identity/version and enum behavior can be regression-tested. */
+internal object HealthConnectMapper {
+    fun records(batch: HealthSyncBatch): List<Record> = buildList {
+        batch.sleepSessions.forEach { add(sleepRecord(it, batch.generationMs)) }
+        batch.workouts.forEach { workout ->
+            add(workoutRecord(workout, batch.generationMs))
+            workout.activeEnergyKcal?.let { calories ->
+                add(
+                    ActiveCaloriesBurnedRecord(
+                        energy = Energy.kilocalories(calories),
+                        startTime = Instant.ofEpochMilli(workout.startMs),
+                        startZoneOffset = zoneOffset(workout.startZoneOffsetSeconds),
+                        endTime = Instant.ofEpochMilli(workout.endMs),
+                        endZoneOffset = zoneOffset(workout.endZoneOffsetSeconds),
+                        metadata = metadata(workoutEnergyClientRecordId(workout.id), batch.generationMs),
+                    ),
+                )
+            }
+            workout.distanceMeters?.let { distance ->
+                add(
+                    DistanceRecord(
+                        distance = distance.meters,
+                        startTime = Instant.ofEpochMilli(workout.startMs),
+                        startZoneOffset = zoneOffset(workout.startZoneOffsetSeconds),
+                        endTime = Instant.ofEpochMilli(workout.endMs),
+                        endZoneOffset = zoneOffset(workout.endZoneOffsetSeconds),
+                        metadata = metadata(workoutDistanceClientRecordId(workout.id), batch.generationMs),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun sleepClientRecordId(sourceId: String): String = "cross-watch-sleep:$sourceId"
+    fun workoutClientRecordId(sourceId: String): String = "cross-watch-workout:$sourceId"
+    fun workoutEnergyClientRecordId(sourceId: String): String = "cross-watch-workout-energy:$sourceId"
+    fun workoutDistanceClientRecordId(sourceId: String): String = "cross-watch-workout-distance:$sourceId"
+
+    fun stageType(stage: SleepStageType): Int = when (stage) {
+        SleepStageType.UNKNOWN -> SleepSessionRecord.STAGE_TYPE_UNKNOWN
+        SleepStageType.AWAKE -> SleepSessionRecord.STAGE_TYPE_AWAKE
+        SleepStageType.SLEEPING -> SleepSessionRecord.STAGE_TYPE_SLEEPING
+        SleepStageType.OUT_OF_BED -> SleepSessionRecord.STAGE_TYPE_OUT_OF_BED
+        SleepStageType.AWAKE_IN_BED -> SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED
+        SleepStageType.LIGHT -> SleepSessionRecord.STAGE_TYPE_LIGHT
+        SleepStageType.DEEP -> SleepSessionRecord.STAGE_TYPE_DEEP
+        SleepStageType.REM -> SleepSessionRecord.STAGE_TYPE_REM
+    }
+
+    fun exerciseType(activity: String): Int = when (activity.lowercase()) {
+        "walking" -> ExerciseSessionRecord.EXERCISE_TYPE_WALKING
+        "running" -> ExerciseSessionRecord.EXERCISE_TYPE_RUNNING
+        "cycling", "biking" -> ExerciseSessionRecord.EXERCISE_TYPE_BIKING
+        "hiking" -> ExerciseSessionRecord.EXERCISE_TYPE_HIKING
+        "swimming", "swimming_pool" -> ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_POOL
+        "swimming_open_water" -> ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_OPEN_WATER
+        "yoga" -> ExerciseSessionRecord.EXERCISE_TYPE_YOGA
+        "pilates" -> ExerciseSessionRecord.EXERCISE_TYPE_PILATES
+        "elliptical" -> ExerciseSessionRecord.EXERCISE_TYPE_ELLIPTICAL
+        "rowing" -> ExerciseSessionRecord.EXERCISE_TYPE_ROWING
+        "rowing_machine" -> ExerciseSessionRecord.EXERCISE_TYPE_ROWING_MACHINE
+        "stair_climbing" -> ExerciseSessionRecord.EXERCISE_TYPE_STAIR_CLIMBING
+        "high_intensity_interval_training" -> ExerciseSessionRecord.EXERCISE_TYPE_HIGH_INTENSITY_INTERVAL_TRAINING
+        "functional_strength_training", "strength_training" -> ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING
+        "traditional_strength_training", "weightlifting" -> ExerciseSessionRecord.EXERCISE_TYPE_WEIGHTLIFTING
+        "dance", "dancing" -> ExerciseSessionRecord.EXERCISE_TYPE_DANCING
+        "boxing" -> ExerciseSessionRecord.EXERCISE_TYPE_BOXING
+        "martial_arts" -> ExerciseSessionRecord.EXERCISE_TYPE_MARTIAL_ARTS
+        "tennis" -> ExerciseSessionRecord.EXERCISE_TYPE_TENNIS
+        "badminton" -> ExerciseSessionRecord.EXERCISE_TYPE_BADMINTON
+        "basketball" -> ExerciseSessionRecord.EXERCISE_TYPE_BASKETBALL
+        "soccer" -> ExerciseSessionRecord.EXERCISE_TYPE_SOCCER
+        "golf" -> ExerciseSessionRecord.EXERCISE_TYPE_GOLF
+        "table_tennis" -> ExerciseSessionRecord.EXERCISE_TYPE_TABLE_TENNIS
+        "volleyball" -> ExerciseSessionRecord.EXERCISE_TYPE_VOLLEYBALL
+        "wheelchair" -> ExerciseSessionRecord.EXERCISE_TYPE_WHEELCHAIR
+        // Fallback: HealthKit can add or emit activity identifiers that Health Connect does not model;
+        // OTHER_WORKOUT preserves the session interval instead of dropping a valid workout.
+        else -> ExerciseSessionRecord.EXERCISE_TYPE_OTHER_WORKOUT
+    }
+
+    private fun sleepRecord(session: SleepSession, generationMs: Long): SleepSessionRecord = SleepSessionRecord(
+        startTime = Instant.ofEpochMilli(session.startMs),
+        startZoneOffset = zoneOffset(session.startZoneOffsetSeconds),
+        endTime = Instant.ofEpochMilli(session.endMs),
+        endZoneOffset = zoneOffset(session.endZoneOffsetSeconds),
+        title = "Apple Watch sleep",
+        stages = session.stages.sortedWith(compareBy(SleepStageInterval::startMs, SleepStageInterval::endMs)).map { stage ->
+            SleepSessionRecord.Stage(
+                startTime = Instant.ofEpochMilli(stage.startMs),
+                endTime = Instant.ofEpochMilli(stage.endMs),
+                stage = stageType(stage.stage),
+            )
+        },
+        metadata = metadata(sleepClientRecordId(session.id), generationMs),
+    )
+
+    private fun workoutRecord(workout: WorkoutSession, generationMs: Long): ExerciseSessionRecord = ExerciseSessionRecord(
+        startTime = Instant.ofEpochMilli(workout.startMs),
+        startZoneOffset = zoneOffset(workout.startZoneOffsetSeconds),
+        endTime = Instant.ofEpochMilli(workout.endMs),
+        endZoneOffset = zoneOffset(workout.endZoneOffsetSeconds),
+        exerciseType = exerciseType(workout.activity),
+        title = workout.title,
+        metadata = metadata(workoutClientRecordId(workout.id), generationMs),
+    )
+
+    private fun zoneOffset(seconds: Int?): ZoneOffset? = seconds?.let(ZoneOffset::ofTotalSeconds)
+
+    private fun metadata(clientRecordId: String, generationMs: Long): Metadata = Metadata.autoRecorded(
+        device = Device(type = Device.TYPE_WATCH),
+        clientRecordId = clientRecordId,
+        clientRecordVersion = generationMs,
+    )
 }
