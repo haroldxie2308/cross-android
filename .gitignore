@@ -6,3 +6,5 @@ build/
 captures/
 .cxx/
 app/build/
+
+.worktrees/
