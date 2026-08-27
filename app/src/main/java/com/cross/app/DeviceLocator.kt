@@ -81,7 +81,7 @@ class DeviceLocator(private val context: Context) {
     internal companion object {
         const val STOP_PHONE_RING_ACTION = "com.cross.app.action.STOP_PHONE_RING"
         private const val FIND_PHONE_CHANNEL_ID = "find_phone"
-        private const val FIND_PHONE_NOTIFICATION_ID = 1001
+        private const val FIND_PHONE_NOTIFICATION_ID = 1002
         private const val FIND_PHONE_REQUEST_CODE = 1001
     }
 }

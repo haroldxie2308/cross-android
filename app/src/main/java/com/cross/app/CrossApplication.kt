@@ -41,16 +41,26 @@ class CrossRuntime(context: Application) {
         transport.onMessage = { message, _ ->
             when (message.type) {
                 com.cross.app.ble.MessageType.HELLO -> {
-                    transport.send(com.cross.app.ble.ProtocolMessage(com.cross.app.ble.MessageType.HELLO, payloadJson = com.cross.app.ble.ProtocolMessage.payload("device_id" to "android", "device_name" to "Cross Android", "app_version" to "1.0", "capabilities" to listOf("notifications", "media", "volume", "health", "find_device"))))
-                    media.refresh()
+                    transport.send(com.cross.app.ble.ProtocolMessage(com.cross.app.ble.MessageType.HELLO, payloadJson = com.cross.app.ble.ProtocolMessage.payload("device_id" to "android", "device_name" to "Cross Android", "app_version" to "1.0", "capabilities" to listOf("notifications", "media", "volume", "health", "find_device")))).also { queued ->
+                        if (queued) media.refresh()
+                    }
                 }
-                com.cross.app.ble.MessageType.MEDIA_COMMAND -> media.handle(message)
+                com.cross.app.ble.MessageType.MEDIA_COMMAND -> {
+                    media.handle(message)
+                    true
+                }
                 com.cross.app.ble.MessageType.NOTIFICATION_ACTION -> com.cross.app.notifications.CrossNotificationListenerService.performAction(message.payloadJson)
-                com.cross.app.ble.MessageType.NOTIFICATION_SYNC_REQUEST -> com.cross.app.notifications.CrossNotificationListenerService.syncActiveNotificationIDs()
-                com.cross.app.ble.MessageType.HEALTH_SNAPSHOT -> storeHealthSnapshot(message.payloadJson)
+                com.cross.app.ble.MessageType.NOTIFICATION_SYNC_REQUEST -> {
+                    com.cross.app.notifications.CrossNotificationListenerService.syncActiveNotificationIDs()
+                    true
+                }
+                com.cross.app.ble.MessageType.HEALTH_SNAPSHOT -> {
+                    storeHealthSnapshot(message.payloadJson)
+                    true
+                }
                 com.cross.app.ble.MessageType.FIND_DEVICE -> handleFindDevice(message.payloadJson)
-                com.cross.app.ble.MessageType.PING -> transport.send(com.cross.app.ble.ProtocolMessage.ack(message.id))
-                else -> Unit
+                com.cross.app.ble.MessageType.PING -> true
+                else -> false
             }
         }
     }
@@ -78,10 +88,10 @@ class CrossRuntime(context: Application) {
         syncLatestHealthToHealthConnect()
     }
 
-    private fun handleFindDevice(payloadJson: String) {
-        if (JSONObject(payloadJson).optString("target") == "phone") {
-            deviceLocator.ringPhone()
-        }
+    private fun handleFindDevice(payloadJson: String): Boolean {
+        if (JSONObject(payloadJson).optString("target") != "phone") return false
+        deviceLocator.ringPhone()
+        return true
     }
 
     fun syncLatestHealthToHealthConnect() {

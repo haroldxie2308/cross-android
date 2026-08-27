@@ -1,6 +1,7 @@
 package com.cross.app.ble
 
 import org.json.JSONObject
+import org.json.JSONArray
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
@@ -50,7 +51,15 @@ data class ProtocolMessage(
         fun fromJson(json: String): ProtocolMessage {
             val root = JSONObject(json)
             val type = MessageType.fromWireName(root.getString("type")) ?: error("Unsupported Cross message type")
-            val id = root.optString("request_id", root.optString("id", "")).takeIf { it.isNotBlank() } ?: ""
+            val helloRequestId = root.opt("request_id")
+            if (type == MessageType.HELLO && (helloRequestId !is String || helloRequestId.isBlank() || helloRequestId.length > 128)) {
+                error("HELLO is missing a nonblank string request_id")
+            }
+            val id = if (type == MessageType.HELLO) {
+                helloRequestId as String
+            } else {
+                root.optString("request_id", root.optString("id", "")).takeIf { it.isNotBlank() } ?: ""
+            }
             val payload = extractTypedPayload(root, type)
             val ackFor = if (type == MessageType.ACK) {
                 root.optString("ack_for", root.optString("for")).takeIf { it.isNotBlank() }
@@ -123,6 +132,32 @@ data class ProtocolMessage(
             keys.forEach { key -> if (source.has(key)) target.put(key, source.get(key)) }
         }
     }
+}
+
+internal fun validateHelloMessage(message: ProtocolMessage): String {
+    require(message.type == MessageType.HELLO) { "Expected a HELLO message" }
+    require(message.id.isNotBlank() && message.id.length <= 128) { "HELLO is missing request_id" }
+    val payload = JSONObject(message.payloadJson)
+    mapOf("device_id" to 128, "device_name" to 128, "app_version" to 64).forEach { (key, maxLength) ->
+        require(payload.has(key) && payload.get(key) is String && payload.getString(key).isNotBlank() && payload.getString(key).length <= maxLength) {
+            "HELLO is missing nonblank $key"
+        }
+    }
+    require(payload.has("capabilities") && payload.get("capabilities") is JSONArray) {
+        "HELLO capabilities must be an array"
+    }
+    val capabilities = payload.getJSONArray("capabilities")
+    require(capabilities.length() > 0) { "HELLO capabilities must not be empty" }
+    for (index in 0 until capabilities.length()) {
+        require(capabilities.get(index) is String && capabilities.getString(index).isNotBlank()) {
+            "HELLO capabilities must contain only nonblank strings"
+        }
+    }
+    val advertisedCapabilities = (0 until capabilities.length()).map(capabilities::getString).toSet()
+    require(advertisedCapabilities.containsAll(setOf("media", "health", "find_device"))) {
+        "HELLO is missing required capabilities"
+    }
+    return PeerBindingCodec.normalizeDeviceId(payload.getString("device_id"))
 }
 
 /** JSON chunk codec compatible with CrossFrameCodec on watchOS. */
