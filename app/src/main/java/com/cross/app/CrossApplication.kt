@@ -4,11 +4,13 @@ import android.app.Application
 import android.util.Log
 import com.cross.app.ble.CrossBleForegroundService
 import com.cross.app.ble.CrossBleServer
+import com.cross.app.ble.InstallIdentityCodec
 import com.cross.app.health.HealthRepository
 import com.cross.app.health.HealthConnectRepository
 import com.cross.app.health.HealthBatchAcceptance
 import com.cross.app.health.HealthSyncJson
 import com.cross.app.health.HealthSyncOutcome
+import com.cross.app.health.HealthSyncFailureMessages
 import com.cross.app.media.MediaManager
 import com.cross.app.notifications.NotificationRules
 import androidx.core.content.ContextCompat
@@ -19,6 +21,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Application composition root. Background services use the same private runtime instance as the UI. */
@@ -36,6 +40,7 @@ class CrossApplication : Application() {
 class CrossRuntime(context: Application) {
     val appContext: Application = context
     private val connectionPreferences = context.getSharedPreferences("cross_connection", android.content.Context.MODE_PRIVATE)
+    private val deviceId = loadOrCreateDeviceId()
     private val healthSyncMutex = Mutex()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val rules = NotificationRules(context)
@@ -47,16 +52,34 @@ class CrossRuntime(context: Application) {
         transport.onMessage = { message, _ ->
             when (message.type) {
                 com.cross.app.ble.MessageType.HELLO -> {
-                    transport.send(com.cross.app.ble.ProtocolMessage(com.cross.app.ble.MessageType.HELLO, payloadJson = com.cross.app.ble.ProtocolMessage.payload("device_id" to "android", "device_name" to "Cross Android", "app_version" to "1.0", "capabilities" to listOf("notifications", "media", "volume", "health", "find_device"))))
-                    media.refresh()
+                    val capabilities = JSONArray()
+                        .put("notifications")
+                        .put("media")
+                        .put("volume")
+                        .put("health")
+                        .put("find_device")
+                    val queued = transport.send(com.cross.app.ble.ProtocolMessage(com.cross.app.ble.MessageType.HELLO, payloadJson = com.cross.app.ble.ProtocolMessage.payload("device_id" to deviceId, "device_name" to "Cross Android", "app_version" to BuildConfig.VERSION_NAME, "capabilities" to capabilities)))
+                    if (queued) {
+                        scope.launch {
+                            yield()
+                            media.refresh()
+                        }
+                    }
+                    queued
                 }
                 com.cross.app.ble.MessageType.MEDIA_COMMAND -> media.handle(message)
                 com.cross.app.ble.MessageType.NOTIFICATION_ACTION -> com.cross.app.notifications.CrossNotificationListenerService.performAction(message.payloadJson)
-                com.cross.app.ble.MessageType.NOTIFICATION_SYNC_REQUEST -> com.cross.app.notifications.CrossNotificationListenerService.syncActiveNotificationIDs()
-                com.cross.app.ble.MessageType.HEALTH_SYNC -> handleHealthSync(message, transport)
+                com.cross.app.ble.MessageType.NOTIFICATION_SYNC_REQUEST -> {
+                    com.cross.app.notifications.CrossNotificationListenerService.syncActiveNotificationIDs()
+                    true
+                }
+                com.cross.app.ble.MessageType.HEALTH_SYNC -> {
+                    handleHealthSync(message, transport)
+                    true
+                }
                 com.cross.app.ble.MessageType.FIND_DEVICE -> handleFindDevice(message.payloadJson)
-                com.cross.app.ble.MessageType.PING -> transport.send(com.cross.app.ble.ProtocolMessage.ack(message.id))
-                else -> Unit
+                com.cross.app.ble.MessageType.PING -> true
+                else -> false
             }
         }
     }
@@ -83,8 +106,9 @@ class CrossRuntime(context: Application) {
         val batch = try {
             HealthSyncJson.decode(message.payloadJson)
         } catch (error: Exception) {
-            healthConnect.reportImportFailure(error)
-            transport.send(com.cross.app.ble.ProtocolMessage.ack(message.id, success = false, error = "Invalid health_sync: $error"))
+            Log.e(TAG, "Health payload rejected: ${error.javaClass.simpleName}")
+            healthConnect.reportInvalidPayloadFailure()
+            transport.send(com.cross.app.ble.ProtocolMessage.ack(message.id, success = false, error = HealthSyncFailureMessages.INVALID_PAYLOAD))
             return
         }
         scope.launch {
@@ -100,11 +124,11 @@ class CrossRuntime(context: Application) {
         batch: com.cross.app.health.HealthSyncBatch,
     ): com.cross.app.ble.ProtocolMessage = try {
         when (health.accept(requestId, batch)) {
-            HealthBatchAcceptance.ALREADY_IMPORTED -> com.cross.app.ble.ProtocolMessage.ack(requestId)
+            HealthBatchAcceptance.ALREADY_IMPORTED -> com.cross.app.ble.ProtocolMessage.ack(requestId, success = true)
             HealthBatchAcceptance.NEEDS_IMPORT -> when (healthConnect.sync(batch)) {
                 HealthSyncOutcome.Completed -> {
                     health.markSynced(batch)
-                    com.cross.app.ble.ProtocolMessage.ack(requestId)
+                    com.cross.app.ble.ProtocolMessage.ack(requestId, success = true)
                 }
                 HealthSyncOutcome.Unavailable -> com.cross.app.ble.ProtocolMessage.ack(
                     requestId,
@@ -119,15 +143,14 @@ class CrossRuntime(context: Application) {
             }
         }
     } catch (error: Exception) {
-        Log.e(TAG, "Health Connect import failed", error)
-        healthConnect.reportImportFailure(error)
-        com.cross.app.ble.ProtocolMessage.ack(requestId, success = false, error = "Health Connect import failed: $error")
+        Log.e(TAG, "Health Connect import failed: ${error.javaClass.simpleName}")
+        healthConnect.reportImportFailure()
+        com.cross.app.ble.ProtocolMessage.ack(requestId, success = false, error = HealthSyncFailureMessages.IMPORT_FAILED)
     }
 
-    private fun handleFindDevice(payloadJson: String) {
-        if (JSONObject(payloadJson).optString("target") == "phone") {
-            deviceLocator.ringPhone()
-        }
+    private fun handleFindDevice(payloadJson: String): Boolean {
+        if (JSONObject(payloadJson).optString("target") != "phone") return false
+        return deviceLocator.ringPhone()
     }
 
     fun syncPendingHealthToHealthConnect() {
@@ -143,7 +166,7 @@ class CrossRuntime(context: Application) {
                         health.markSynced(batch)
                     }
                 } catch (error: Exception) {
-                    Log.e(TAG, "Health Connect sync failed", error)
+                    Log.e(TAG, "Health Connect sync failed: ${error.javaClass.simpleName}")
                 }
             }
         }
@@ -165,10 +188,40 @@ class CrossRuntime(context: Application) {
 
     fun shouldStartBleService(): Boolean = connectionPreferences.getBoolean(KEY_BLE_ENABLED, false)
 
+    fun replacePairedWatch(): Result<Unit> {
+        val resetResult = ble.resetPeerBinding()
+        if (resetResult.isFailure) {
+            val resetError = checkNotNull(resetResult.exceptionOrNull()) { "Failed peer reset did not contain an error" }
+            return Result.failure(
+                IllegalStateException("Could not clear the paired watch binding", resetError),
+            )
+        }
+        return runCatching {
+            startBleService()
+            ble.start().getOrThrow()
+        }.recoverCatching { error ->
+            throw IllegalStateException("The paired watch was cleared, but Bluetooth advertising could not start", error)
+        }
+    }
+
     fun stopPhoneRing() = deviceLocator.stopRingPhone()
+
+    private fun loadOrCreateDeviceId(): String {
+        InstallIdentityCodec.decode(connectionPreferences.all, KEY_DEVICE_ID_INITIALIZED, KEY_DEVICE_ID)?.let { return it }
+        val generated = InstallIdentityCodec.generate()
+        check(connectionPreferences.edit()
+            .putBoolean(KEY_DEVICE_ID_INITIALIZED, true)
+            .putString(KEY_DEVICE_ID, generated)
+            .commit()) { "Could not persist the Android device identity" }
+        return checkNotNull(
+            InstallIdentityCodec.decode(connectionPreferences.all, KEY_DEVICE_ID_INITIALIZED, KEY_DEVICE_ID),
+        ) { "Persisted Android device identity is missing" }
+    }
 
     private companion object {
         const val KEY_BLE_ENABLED = "ble_enabled"
+        const val KEY_DEVICE_ID_INITIALIZED = "android_device_id_initialized"
+        const val KEY_DEVICE_ID = "android_device_id"
         const val TAG = "CrossHealthSync"
     }
 }

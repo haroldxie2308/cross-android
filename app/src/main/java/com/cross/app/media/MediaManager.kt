@@ -7,8 +7,6 @@ import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -18,6 +16,7 @@ import com.cross.app.notifications.CrossNotificationListenerService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONException
 import org.json.JSONObject
 
 /** Reads the active phone media session and executes watch commands through its controls. */
@@ -34,22 +33,12 @@ data class MediaState(
 class MediaManager(private val context: Context) {
     private val manager = context.getSystemService(MediaSessionManager::class.java)
     private val audioManager = context.getSystemService(AudioManager::class.java)
-    private val refreshHandler = Handler(Looper.getMainLooper())
     private val _state = MutableStateFlow(MediaState())
     val state: StateFlow<MediaState> = _state.asStateFlow()
     var onStateChanged: ((MediaState) -> Unit)? = null
     private var controller: MediaController? = null
     private var controllerCallback: MediaController.Callback? = null
     private var destroyedSessionToken: MediaSession.Token? = null
-    private var tickerScheduled = false
-
-    private val stateRefreshRunnable = object : Runnable {
-        override fun run() {
-            tickerScheduled = false
-            if (controller == null) return
-            refresh()
-        }
-    }
 
     init {
         runCatching {
@@ -79,20 +68,22 @@ class MediaManager(private val context: Context) {
         }
     }
 
-    fun handle(message: ProtocolMessage) {
-        if (message.type != MessageType.MEDIA_COMMAND) return
-        val wireCommand = runCatching { JSONObject(message.payloadJson).optString("command") }
-            .onFailure { Log.w(TAG, "Could not parse media command payload", it) }
-            .getOrNull()
-            .orEmpty()
+    fun handle(message: ProtocolMessage): Boolean {
+        if (message.type != MessageType.MEDIA_COMMAND) return false
+        val wireCommand = try {
+            JSONObject(message.payloadJson).optString("command")
+        } catch (error: JSONException) {
+            Log.w(TAG, "Could not parse media command payload: ${error.javaClass.simpleName}")
+            return false
+        }
         val command = MediaCommandMapper.fromWireValue(wireCommand)
         if (command == null) {
-            Log.w(TAG, "Ignoring unsupported media command wireValue=$wireCommand")
-            return
+            Log.w(TAG, "Ignoring unsupported media command")
+            return false
         }
 
         refresh()
-        when (command) {
+        val succeeded = when (command) {
             MediaCommand.PLAY -> executeTransportCommand("play") { it.play() }
             MediaCommand.PAUSE -> executeTransportCommand("pause") { it.pause() }
             MediaCommand.PLAY_PAUSE -> executePlayPause()
@@ -102,48 +93,61 @@ class MediaManager(private val context: Context) {
             MediaCommand.VOLUME_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
         }
         refresh()
-        Log.d(TAG, "Handled media command wireValue=$wireCommand")
+        if (succeeded) Log.d(TAG, "Handled media command command=$command")
+        return succeeded
     }
 
     /** Adjusts the active media session volume, falling back to the phone music stream. */
-    fun adjustVolume(direction: Int) {
+    fun adjustVolume(direction: Int): Boolean {
         val activeController = controller
-        if (activeController != null) {
+        return if (activeController != null) {
             Log.d(TAG, "Adjusting active media session volume direction=$direction package=${activeController.packageName}")
-            activeController.adjustVolume(direction, AudioManager.FLAG_SHOW_UI)
+            logicalActionSucceeded(
+                action = { activeController.adjustVolume(direction, AudioManager.FLAG_SHOW_UI) },
+                onFailure = { Log.w(TAG, "Media volume command failed: ${it.javaClass.simpleName}") },
+            )
         } else if (audioManager != null) {
+            // Fallback: volume remains actionable without an active media session because Android's
+            // music-stream control is a user-visible, system-supported execution path.
             Log.d(TAG, "Adjusting phone music-stream volume direction=$direction")
-            audioManager.adjustSuggestedStreamVolume(direction, AudioManager.STREAM_MUSIC, AudioManager.FLAG_SHOW_UI)
+            logicalActionSucceeded(
+                action = { audioManager.adjustSuggestedStreamVolume(direction, AudioManager.STREAM_MUSIC, AudioManager.FLAG_SHOW_UI) },
+                onFailure = { Log.w(TAG, "Phone volume command failed: ${it.javaClass.simpleName}") },
+            )
         } else {
             Log.w(TAG, "Unable to adjust volume because no audio service is available")
+            false
         }
     }
 
-    private fun executeTransportCommand(name: String, action: (MediaController.TransportControls) -> Unit) {
+    private fun executeTransportCommand(name: String, action: (MediaController.TransportControls) -> Unit): Boolean {
         val activeController = controller
         if (activeController == null) {
             Log.w(TAG, "Unable to execute media command=$name because no active session is available")
-            return
+            return false
         }
         Log.d(TAG, "Executing media command=$name package=${activeController.packageName}")
-        runCatching { action(activeController.transportControls) }
-            .onFailure { Log.w(TAG, "Media command failed command=$name package=${activeController.packageName}", it) }
+        return logicalActionSucceeded(
+            action = { action(activeController.transportControls) },
+            onFailure = { Log.w(TAG, "Media command failed command=$name: ${it.javaClass.simpleName}") },
+        )
     }
 
-    private fun executePlayPause() {
+    private fun executePlayPause(): Boolean {
         val activeController = controller
         if (activeController == null) {
             Log.w(TAG, "Unable to execute media command=play_pause because no active session is available")
-            return
+            return false
         }
         val isPlaying = activeController.playbackState?.state == PlaybackState.STATE_PLAYING
         val action = if (isPlaying) "pause" else "play"
         Log.d(TAG, "Executing media command=play_pause action=$action package=${activeController.packageName}")
-        runCatching {
-            if (isPlaying) activeController.transportControls.pause() else activeController.transportControls.play()
-        }.onFailure {
-            Log.w(TAG, "Media command failed command=play_pause package=${activeController.packageName}", it)
-        }
+        return logicalActionSucceeded(
+            action = {
+                if (isPlaying) activeController.transportControls.pause() else activeController.transportControls.play()
+            },
+            onFailure = { Log.w(TAG, "Media command failed command=play_pause: ${it.javaClass.simpleName}") },
+        )
     }
 
     private fun executeSkipCommand(
@@ -151,33 +155,39 @@ class MediaManager(private val context: Context) {
         actionFlag: Long,
         fallbackKeyCode: Int,
         action: (MediaController.TransportControls) -> Unit,
-    ) {
+    ): Boolean {
         val activeController = controller
         if (activeController == null) {
             Log.w(TAG, "Unable to execute media command=$name because no active session is available")
-            return
+            return false
         }
         val actions = activeController.playbackState?.actions ?: 0L
         if (actions and actionFlag == 0L) {
+            // Fallback: some controllers omit skip capability flags but still accept the standard
+            // Android media key, which is the platform route for this exact action.
             Log.w(TAG, "Active media session does not advertise command=$name; dispatching media-key fallback package=${activeController.packageName}")
-            dispatchMediaKey(fallbackKeyCode)
-            return
+            return dispatchMediaKey(fallbackKeyCode)
         }
         Log.d(TAG, "Executing media command=$name package=${activeController.packageName}")
-        runCatching { action(activeController.transportControls) }
-            .onFailure { Log.w(TAG, "Media command failed command=$name package=${activeController.packageName}", it) }
+        return logicalActionSucceeded(
+            action = { action(activeController.transportControls) },
+            onFailure = { Log.w(TAG, "Media command failed command=$name: ${it.javaClass.simpleName}") },
+        )
     }
 
-    private fun dispatchMediaKey(keyCode: Int) {
+    private fun dispatchMediaKey(keyCode: Int): Boolean {
         val activeAudioManager = audioManager
         if (activeAudioManager == null) {
             Log.w(TAG, "Unable to dispatch media-key fallback keyCode=$keyCode because no audio service is available")
-            return
+            return false
         }
-        runCatching {
-            activeAudioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-            activeAudioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-        }.onFailure { Log.w(TAG, "Media-key fallback failed keyCode=$keyCode", it) }
+        return logicalActionSucceeded(
+            action = {
+                activeAudioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                activeAudioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            },
+            onFailure = { Log.w(TAG, "Media-key fallback failed keyCode=$keyCode: ${it.javaClass.simpleName}") },
+        )
     }
 
     private fun onActiveSessionsChanged(sessions: List<MediaController>?) {
@@ -193,12 +203,12 @@ class MediaManager(private val context: Context) {
                 clearController()
                 refresh()
             } else if (controller?.sessionToken == target.sessionToken) {
-                publish(target)
+                publish(target, playback = state)
             }
         }
 
         override fun onMetadataChanged(metadata: android.media.MediaMetadata?) {
-            if (controller?.sessionToken == target.sessionToken) publish(target)
+            if (controller?.sessionToken == target.sessionToken) publish(target, metadata = metadata)
         }
 
         override fun onSessionDestroyed() {
@@ -210,17 +220,23 @@ class MediaManager(private val context: Context) {
         }
     }
 
-    private fun publish(value: MediaController?) {
-        val next = buildState(value)
+    private fun publish(
+        value: MediaController?,
+        metadata: android.media.MediaMetadata? = value?.metadata,
+        playback: PlaybackState? = value?.playbackState,
+    ) {
+        val next = buildState(value, metadata, playback)
         if (_state.value == next) return
         _state.value = next
         onStateChanged?.invoke(next)
     }
 
-    private fun buildState(value: MediaController?): MediaState {
+    private fun buildState(
+        value: MediaController?,
+        metadata: android.media.MediaMetadata?,
+        playback: PlaybackState?,
+    ): MediaState {
         if (value == null) return MediaState()
-        val metadata = value.metadata
-        val playback = value.playbackState
         val durationMs = (metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
         return MediaState(
             title = metadata?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE) ?: "Nothing playing",
@@ -262,11 +278,9 @@ class MediaManager(private val context: Context) {
             }
         }
         if (controller == null) {
-            stopTicker()
             publish(null)
         } else {
             publish(controller)
-            scheduleTicker()
         }
     }
 
@@ -283,28 +297,26 @@ class MediaManager(private val context: Context) {
 
     private fun clearController() {
         detachController()
-        stopTicker()
         publish(null)
-    }
-
-    private fun scheduleTicker() {
-        if (tickerScheduled || controller == null) return
-        tickerScheduled = true
-        refreshHandler.postDelayed(stateRefreshRunnable, STATE_REFRESH_INTERVAL_MS)
-    }
-
-    private fun stopTicker() {
-        tickerScheduled = false
-        refreshHandler.removeCallbacks(stateRefreshRunnable)
     }
 
     private companion object {
         const val TAG = "MediaManager"
-        const val STATE_REFRESH_INTERVAL_MS = 1_500L
         val TERMINAL_STATES = setOf(
             PlaybackState.STATE_NONE,
             PlaybackState.STATE_STOPPED,
             PlaybackState.STATE_ERROR,
         )
     }
+}
+
+internal inline fun logicalActionSucceeded(
+    action: () -> Unit,
+    onFailure: (RuntimeException) -> Unit,
+): Boolean = try {
+    action()
+    true
+} catch (error: RuntimeException) {
+    onFailure(error)
+    false
 }

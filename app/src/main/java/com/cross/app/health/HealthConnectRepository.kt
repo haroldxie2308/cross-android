@@ -43,6 +43,56 @@ sealed interface HealthSyncOutcome {
     data object PermissionRequired : HealthSyncOutcome
 }
 
+internal object HealthPermissionRationale {
+    const val SHOW_RATIONALE_ACTION = "androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE"
+    const val VIEW_PERMISSION_USAGE_ACTION = "android.intent.action.VIEW_PERMISSION_USAGE"
+
+    fun handles(action: String?): Boolean =
+        action == SHOW_RATIONALE_ACTION || action == VIEW_PERMISSION_USAGE_ACTION
+}
+
+internal data class HealthConnectDeletionPlan(
+    val sleepClientRecordIds: List<String>,
+    val workoutClientRecordIds: List<String>,
+    val workoutEnergyClientRecordIds: List<String>,
+    val workoutDistanceClientRecordIds: List<String>,
+)
+
+internal fun healthConnectDeletionPlan(batch: HealthSyncBatch): HealthConnectDeletionPlan {
+    val deletedSleepIds = batch.deleted
+        .filter { it.kind == DeletedHealthRecordKind.SLEEP }
+        .map { it.id }
+    val deletedWorkoutIds = batch.deleted
+        .filter { it.kind == DeletedHealthRecordKind.WORKOUT }
+        .map { it.id }
+    val workoutsWithoutEnergy = batch.workouts.filter { it.activeEnergyKcal == null }.map { it.id }
+    val workoutsWithoutDistance = batch.workouts.filter { it.distanceMeters == null }.map { it.id }
+    return HealthConnectDeletionPlan(
+        sleepClientRecordIds = deletedSleepIds.map(HealthConnectMapper::sleepClientRecordId),
+        workoutClientRecordIds = deletedWorkoutIds.map(HealthConnectMapper::workoutClientRecordId),
+        workoutEnergyClientRecordIds = (deletedWorkoutIds + workoutsWithoutEnergy)
+            .distinct()
+            .map(HealthConnectMapper::workoutEnergyClientRecordId),
+        workoutDistanceClientRecordIds = (deletedWorkoutIds + workoutsWithoutDistance)
+            .distinct()
+            .map(HealthConnectMapper::workoutDistanceClientRecordId),
+    )
+}
+
+internal fun healthConnectRequiredPermissions(batch: HealthSyncBatch?): Set<String> {
+    if (batch == null) return HealthConnectRepository.WRITE_PERMISSIONS
+    return buildSet {
+        if (batch.sleepSessions.isNotEmpty() || batch.deleted.any { it.kind == DeletedHealthRecordKind.SLEEP }) {
+            add(HealthConnectRepository.WRITE_SLEEP)
+        }
+        if (batch.workouts.isNotEmpty() || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) {
+            add(HealthConnectRepository.WRITE_EXERCISE)
+            add(HealthConnectRepository.WRITE_ACTIVE_CALORIES)
+            add(HealthConnectRepository.WRITE_DISTANCE)
+        }
+    }
+}
+
 /** Writes lossless watch-originated sessions to Health Connect with retry-safe source identities. */
 class HealthConnectRepository(context: Context) {
     private val appContext = context.applicationContext
@@ -56,19 +106,23 @@ class HealthConnectRepository(context: Context) {
     fun permissionRequestContract(): ActivityResultContract<Set<String>, Set<String>> =
         PermissionController.createRequestPermissionResultContract()
 
-    fun reportImportFailure(error: Exception) {
-        _status.value = HealthSyncStatus.Failed(error.toString())
+    fun reportInvalidPayloadFailure() {
+        _status.value = HealthSyncStatus.Failed(HealthSyncFailureMessages.INVALID_PAYLOAD)
+    }
+
+    fun reportImportFailure() {
+        _status.value = HealthSyncStatus.Failed(HealthSyncFailureMessages.IMPORT_FAILED)
     }
 
     suspend fun refreshStatus(batch: HealthSyncBatch?) {
         val client = availableClientOrUpdateStatus() ?: return
-        val missing = requiredPermissions(batch) - client.permissionController.getGrantedPermissions()
+        val missing = healthConnectRequiredPermissions(batch) - client.permissionController.getGrantedPermissions()
         _status.value = if (missing.isEmpty()) HealthSyncStatus.Ready else HealthSyncStatus.PermissionRequired(missing)
     }
 
     suspend fun sync(batch: HealthSyncBatch): HealthSyncOutcome = syncMutex.withLock {
         val client = availableClientOrUpdateStatus() ?: return@withLock HealthSyncOutcome.Unavailable
-        val missing = requiredPermissions(batch) - client.permissionController.getGrantedPermissions()
+        val missing = healthConnectRequiredPermissions(batch) - client.permissionController.getGrantedPermissions()
         if (missing.isNotEmpty()) {
             _status.value = HealthSyncStatus.PermissionRequired(missing)
             return@withLock HealthSyncOutcome.PermissionRequired
@@ -76,8 +130,8 @@ class HealthConnectRepository(context: Context) {
 
         _status.value = HealthSyncStatus.Syncing(batch.generationMs)
         try {
-            deleteRecords(client, batch.deleted)
             val records = HealthConnectMapper.records(batch)
+            deleteRecords(client, healthConnectDeletionPlan(batch))
             if (records.isNotEmpty()) client.insertRecords(records)
             _status.value = HealthSyncStatus.Synced(
                 generationMs = batch.generationMs,
@@ -87,10 +141,12 @@ class HealthConnectRepository(context: Context) {
             )
             HealthSyncOutcome.Completed
         } catch (error: SecurityException) {
-            _status.value = HealthSyncStatus.PermissionRequired(requiredPermissions(batch))
+            // Fallback: Health Connect permission can be revoked between preflight and the write;
+            // requesting it again is recoverable because the durable batch remains pending.
+            _status.value = HealthSyncStatus.PermissionRequired(healthConnectRequiredPermissions(batch))
             HealthSyncOutcome.PermissionRequired
         } catch (error: Exception) {
-            _status.value = HealthSyncStatus.Failed(error.toString())
+            _status.value = HealthSyncStatus.Failed(HealthSyncFailureMessages.IMPORT_FAILED)
             throw error
         }
     }
@@ -107,38 +163,30 @@ class HealthConnectRepository(context: Context) {
         }
     }
 
-    private suspend fun deleteRecords(client: HealthConnectClient, deleted: List<DeletedHealthRecord>) {
-        val sleepIds = deleted.filter { it.kind == DeletedHealthRecordKind.SLEEP }.map { HealthConnectMapper.sleepClientRecordId(it.id) }
-        if (sleepIds.isNotEmpty()) {
-            client.deleteRecords(SleepSessionRecord::class, recordIdsList = emptyList(), clientRecordIdsList = sleepIds)
+    private suspend fun deleteRecords(client: HealthConnectClient, plan: HealthConnectDeletionPlan) {
+        if (plan.sleepClientRecordIds.isNotEmpty()) {
+            client.deleteRecords(SleepSessionRecord::class, recordIdsList = emptyList(), clientRecordIdsList = plan.sleepClientRecordIds)
         }
-        val workoutIds = deleted.filter { it.kind == DeletedHealthRecordKind.WORKOUT }.map { it.id }
-        if (workoutIds.isNotEmpty()) {
+        if (plan.workoutClientRecordIds.isNotEmpty()) {
             client.deleteRecords(
                 ExerciseSessionRecord::class,
                 recordIdsList = emptyList(),
-                clientRecordIdsList = workoutIds.map(HealthConnectMapper::workoutClientRecordId),
+                clientRecordIdsList = plan.workoutClientRecordIds,
             )
+        }
+        if (plan.workoutEnergyClientRecordIds.isNotEmpty()) {
             client.deleteRecords(
                 ActiveCaloriesBurnedRecord::class,
                 recordIdsList = emptyList(),
-                clientRecordIdsList = workoutIds.map(HealthConnectMapper::workoutEnergyClientRecordId),
+                clientRecordIdsList = plan.workoutEnergyClientRecordIds,
             )
+        }
+        if (plan.workoutDistanceClientRecordIds.isNotEmpty()) {
             client.deleteRecords(
                 DistanceRecord::class,
                 recordIdsList = emptyList(),
-                clientRecordIdsList = workoutIds.map(HealthConnectMapper::workoutDistanceClientRecordId),
+                clientRecordIdsList = plan.workoutDistanceClientRecordIds,
             )
-        }
-    }
-
-    private fun requiredPermissions(batch: HealthSyncBatch?): Set<String> {
-        if (batch == null) return WRITE_PERMISSIONS
-        return buildSet {
-            if (batch.sleepSessions.isNotEmpty() || batch.deleted.any { it.kind == DeletedHealthRecordKind.SLEEP }) add(WRITE_SLEEP)
-            if (batch.workouts.isNotEmpty() || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) add(WRITE_EXERCISE)
-            if (batch.workouts.any { it.activeEnergyKcal != null } || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) add(WRITE_ACTIVE_CALORIES)
-            if (batch.workouts.any { it.distanceMeters != null } || batch.deleted.any { it.kind == DeletedHealthRecordKind.WORKOUT }) add(WRITE_DISTANCE)
         }
     }
 
