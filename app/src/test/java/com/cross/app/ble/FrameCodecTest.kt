@@ -27,6 +27,24 @@ class FrameCodecTest {
     }
 
     @Test
+    fun rejectsCoercedFrameFieldTypes() {
+        fun frame(frameId: Any, chunkIndex: Any, chunkCount: Any, payload: Any): ByteArray = JSONObject()
+            .put("frame_id", frameId)
+            .put("chunk_index", chunkIndex)
+            .put("chunk_count", chunkCount)
+            .put("payload", payload)
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+
+        assertEquals(null, FrameCodec.Reassembler().accept(frame(7, 0, 1, "")))
+        assertEquals(null, FrameCodec.Reassembler().accept(frame("frame-1", 0, 1, 7)))
+        assertEquals(null, FrameCodec.Reassembler().accept(frame("frame-1", "0", 1, "")))
+        assertEquals(null, FrameCodec.Reassembler().accept(frame("frame-1", 0, "1", "")))
+        assertEquals(null, FrameCodec.Reassembler().accept(frame("frame-1", false, 1, "")))
+        assertEquals(null, FrameCodec.Reassembler().accept(frame("frame-1", 0, true, "")))
+    }
+
+    @Test
     fun rejectsUnreasonableChunkCountAndPayloadSize() {
         val tooManyChunks = JSONObject()
             .put("frame_id", "malformed")
@@ -57,11 +75,35 @@ class FrameCodecTest {
 
         assertTrue(frames.size > 1)
         assertEquals(null, reassembler.accept(frames.first()))
+        now = 900
+        assertEquals(null, reassembler.accept(frames.first()))
         now = 1_001
         assertEquals(null, reassembler.accept(frames[1]))
         var result: ByteArray? = null
         frames.drop(2).forEach { result = reassembler.accept(it) ?: result }
+        assertEquals(null, result)
         result = reassembler.accept(frames.first()) ?: result
+        assertEquals(message.toJson(), result!!.toString(StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun continuousUniqueChunkProgressCompletesBeyondTheTotalTimeout() {
+        var now = 0L
+        val message = ProtocolMessage(
+            MessageType.NOTIFICATION,
+            id = "progressing",
+            payloadJson = ProtocolMessage.payload("text" to "continuous progress ".repeat(20)),
+        )
+        val frames = FrameCodec.encode(message, chunkSize = 17)
+        val reassembler = FrameCodec.Reassembler(nowMs = { now }, timeoutMs = 1_000)
+        var result: ByteArray? = null
+
+        frames.forEachIndexed { index, frame ->
+            if (index > 0) now += 900
+            result = reassembler.accept(frame) ?: result
+        }
+
+        assertTrue(now > 1_000)
         assertEquals(message.toJson(), result!!.toString(StandardCharsets.UTF_8))
     }
 

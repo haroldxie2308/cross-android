@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.security.MessageDigest
 
 enum class SleepStageType(val wireName: String) {
@@ -71,6 +72,11 @@ data class HealthSyncBatch(
 
 enum class HealthBatchAcceptance { NEEDS_IMPORT, ALREADY_IMPORTED }
 
+internal object HealthSyncFailureMessages {
+    const val INVALID_PAYLOAD = "Invalid health_sync payload; update Cross on both devices and retry"
+    const val IMPORT_FAILED = "Health Connect import failed; the generation remains pending"
+}
+
 internal data class HealthReceiptState(
     val requestGenerations: Map<String, Long>,
     val appliedGenerationHashes: Map<Long, String>,
@@ -90,12 +96,12 @@ class HealthRepository(context: Context) {
 
     fun accept(requestId: String, batch: HealthSyncBatch): HealthBatchAcceptance {
         val current = _latest.value
-        val requestGenerations = storedObject(KEY_REQUEST_GENERATIONS)
-        val generationHashes = storedObject(KEY_APPLIED_GENERATION_HASHES)
+        val requestGenerations = storedObject(KEY_REQUEST_GENERATIONS).toLongMap()
+        val generationHashes = storedObject(KEY_APPLIED_GENERATION_HASHES).toLongKeyMap()
         val acceptance = decideHealthReceipt(
             state = HealthReceiptState(
-                requestGenerations = requestGenerations.toLongMap(),
-                appliedGenerationHashes = generationHashes.toLongKeyMap(),
+                requestGenerations = requestGenerations,
+                appliedGenerationHashes = generationHashes,
                 currentGenerationMs = current?.generationMs,
                 currentHash = current?.fingerprint(),
                 hasPendingSync = hasPendingSync,
@@ -103,18 +109,19 @@ class HealthRepository(context: Context) {
             requestId = requestId,
             batch = batch,
         )
+        val updatedRequestGenerations = boundHealthRequestHistory(
+            requestGenerations + (requestId to batch.generationMs),
+        )
         if (acceptance == HealthBatchAcceptance.ALREADY_IMPORTED) {
-            requestGenerations.put(requestId, batch.generationMs)
-            check(prefs.edit().putString(KEY_REQUEST_GENERATIONS, requestGenerations.toString()).commit()) {
+            check(prefs.edit().putString(KEY_REQUEST_GENERATIONS, updatedRequestGenerations.toRequestJsonObject().toString()).commit()) {
                 "Could not persist the health_sync request result"
             }
             return acceptance
         }
-        requestGenerations.put(requestId, batch.generationMs)
         check(prefs.edit()
             .putString(KEY_LATEST, HealthSyncJson.encode(batch))
             .putBoolean(KEY_PENDING, true)
-            .putString(KEY_REQUEST_GENERATIONS, requestGenerations.toString())
+            .putString(KEY_REQUEST_GENERATIONS, updatedRequestGenerations.toRequestJsonObject().toString())
             .commit()) { "Could not durably persist health_sync generation ${batch.generationMs}" }
         _latest.value = batch
         return acceptance
@@ -122,11 +129,12 @@ class HealthRepository(context: Context) {
 
     fun markSynced(batch: HealthSyncBatch) {
         require(_latest.value == batch) { "Cannot mark a different health_sync generation as complete" }
-        val generationHashes = storedObject(KEY_APPLIED_GENERATION_HASHES)
-            .put(batch.generationMs.toString(), batch.fingerprint())
+        val generationHashes = boundAppliedGenerationHistory(
+            storedObject(KEY_APPLIED_GENERATION_HASHES).toLongKeyMap() + (batch.generationMs to batch.fingerprint()),
+        )
         check(prefs.edit()
             .putBoolean(KEY_PENDING, false)
-            .putString(KEY_APPLIED_GENERATION_HASHES, generationHashes.toString())
+            .putString(KEY_APPLIED_GENERATION_HASHES, generationHashes.toGenerationJsonObject().toString())
             .commit()) { "Could not persist the completed health_sync generation" }
     }
 
@@ -137,9 +145,17 @@ class HealthRepository(context: Context) {
         return JSONObject(stored)
     }
 
-    private fun JSONObject.toLongMap(): Map<String, Long> = keys().asSequence().associateWith(::getLong)
+    private fun JSONObject.toLongMap(): Map<String, Long> = decodeStoredRequestGenerations(this)
 
-    private fun JSONObject.toLongKeyMap(): Map<Long, String> = keys().asSequence().associate { key -> key.toLong() to getString(key) }
+    private fun JSONObject.toLongKeyMap(): Map<Long, String> = decodeStoredAppliedGenerationHashes(this)
+
+    private fun Map<String, Long>.toRequestJsonObject(): JSONObject = JSONObject().also { root ->
+        forEach(root::put)
+    }
+
+    private fun Map<Long, String>.toGenerationJsonObject(): JSONObject = JSONObject().also { root ->
+        forEach { (generation, hash) -> root.put(generation.toString(), hash) }
+    }
 
     private companion object {
         const val PREFERENCES_NAME = "cross_health_sync"
@@ -149,6 +165,57 @@ class HealthRepository(context: Context) {
         const val KEY_APPLIED_GENERATION_HASHES = "applied_generation_hashes"
     }
 }
+
+internal fun boundHealthRequestHistory(
+    history: Map<String, Long>,
+    limit: Int = MAX_HEALTH_RECEIPT_HISTORY,
+): Map<String, Long> {
+    require(limit > 0) { "Health receipt history limit must be positive" }
+    return history.entries
+        .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
+        .take(limit)
+        .associate { it.toPair() }
+}
+
+internal fun boundAppliedGenerationHistory(
+    history: Map<Long, String>,
+    limit: Int = MAX_HEALTH_RECEIPT_HISTORY,
+): Map<Long, String> {
+    require(limit > 0) { "Health receipt history limit must be positive" }
+    return history.entries
+        .sortedByDescending { it.key }
+        .take(limit)
+        .associate { it.toPair() }
+}
+
+internal const val MAX_HEALTH_RECEIPT_HISTORY = 256
+
+internal fun decodeStoredRequestGenerations(root: JSONObject): Map<String, Long> =
+    root.keys().asSequence().associateWith { requestId ->
+        val stored = root.get(requestId)
+        val generation = when (stored) {
+            is Int -> stored.toLong()
+            is Long -> stored
+            else -> throw IllegalStateException("Stored health request generation has the wrong type")
+        }
+        check(generation > 0L) { "Stored health request generation must be positive" }
+        generation
+    }
+
+internal fun decodeStoredAppliedGenerationHashes(root: JSONObject): Map<Long, String> =
+    root.keys().asSequence().associate { storedGeneration ->
+        val generation = storedGeneration.toLongOrNull()
+            ?: error("Stored applied health generation key is not a signed 64-bit integer")
+        check(generation > 0L && generation.toString() == storedGeneration) {
+            "Stored applied health generation key must be a canonical positive integer"
+        }
+        val hash = root.get(storedGeneration) as? String
+            ?: error("Stored applied health generation hash has the wrong type")
+        check(LOWERCASE_SHA256.matches(hash)) { "Stored applied health generation hash is invalid" }
+        generation to hash
+    }
+
+private val LOWERCASE_SHA256 = Regex("^[0-9a-f]{64}$")
 
 internal fun HealthSyncBatch.fingerprint(): String = MessageDigest.getInstance("SHA-256")
     .digest(HealthSyncJson.encode(this).toByteArray(Charsets.UTF_8))
@@ -290,7 +357,9 @@ internal object HealthSyncJson {
 
     private fun JSONObject.requiredNonBlankString(key: String): String {
         require(has(key) && !isNull(key)) { "health_sync is missing required field: $key" }
-        return getString(key).also { require(it.isNotBlank()) { "health_sync field $key must not be blank" } }
+        val value = get(key)
+        require(value is String) { "health_sync field $key must be a string" }
+        return value.also { require(it.isNotBlank()) { "health_sync field $key must not be blank" } }
     }
 
     private fun JSONObject.requiredPositiveLong(key: String): Long = requiredLong(key).also {
@@ -305,9 +374,13 @@ internal object HealthSyncJson {
         require(has(key) && !isNull(key)) { "health_sync is missing required field: $key" }
         val value = get(key)
         require(value is Number) { "health_sync field $key must be a number" }
-        val asDouble = value.toDouble()
-        require(asDouble.isFinite() && asDouble % 1.0 == 0.0) { "health_sync field $key must be an integer" }
-        return value.toLong()
+        return try {
+            BigDecimal(value.toString()).longValueExact()
+        } catch (error: ArithmeticException) {
+            throw IllegalArgumentException("health_sync field $key must be an exact signed 64-bit integer", error)
+        } catch (error: NumberFormatException) {
+            throw IllegalArgumentException("health_sync field $key must be an exact signed 64-bit integer", error)
+        }
     }
 
     private fun JSONObject.optionalZoneOffsetSeconds(key: String): Int? {
@@ -319,7 +392,9 @@ internal object HealthSyncJson {
 
     private fun JSONObject.optionalString(key: String): String? {
         if (!has(key) || isNull(key)) return null
-        return getString(key)
+        val value = get(key)
+        require(value is String) { "health_sync field $key must be a string when present" }
+        return value
     }
 
     private fun JSONObject.optionalNonNegativeDouble(key: String): Double? {

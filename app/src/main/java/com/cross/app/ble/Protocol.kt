@@ -1,6 +1,7 @@
 package com.cross.app.ble
 
 import org.json.JSONObject
+import org.json.JSONArray
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
@@ -35,11 +36,13 @@ data class ProtocolMessage(
 ) {
     /** Encodes the message using the envelope consumed by the Swift watch client. */
     fun toJson(): String {
+        val requestId = requireBoundedProtocolIdentifier(id, "request_id")
+        requirePositiveIntegralTimestamp(timestampMs)
         val payload = JSONObject(payloadJson)
         return JSONObject()
             .put("schema_version", SCHEMA_VERSION)
             .put("type", type.wireName)
-            .put("request_id", id)
+            .put("request_id", requestId)
             .put("timestamp_ms", timestampMs)
             .also { root -> addTypedPayload(root, payload, ackFor) }
             .toString()
@@ -49,25 +52,26 @@ data class ProtocolMessage(
         /** Decodes the required schema-v2 watch envelope. */
         fun fromJson(json: String): ProtocolMessage {
             val root = JSONObject(json)
-            require(root.getInt("schema_version") == SCHEMA_VERSION) { "Unsupported Cross schema_version" }
+            require(root.opt("schema_version") == SCHEMA_VERSION) { "Unsupported Cross schema_version" }
+            require(LEGACY_FIELDS.none(root::has)) { "Legacy Cross protocol fields are not supported" }
             val type = MessageType.fromWireName(root.getString("type")) ?: error("Unsupported Cross message type")
-            val id = root.getString("request_id").also { require(it.isNotBlank()) { "Cross message request_id must not be blank" } }
+            val id = requireBoundedProtocolIdentifier(root.opt("request_id"), "request_id")
+            val timestampMs = requirePositiveIntegralTimestamp(root.opt("timestamp_ms"))
             val payload = extractTypedPayload(root, type)
             val ackFor = if (type == MessageType.ACK) {
-                root.getString("ack_for").takeIf { it.isNotBlank() }
-                    ?: error("ACK is missing ack_for")
+                requireBoundedProtocolIdentifier(root.opt("ack_for"), "ack_for")
             } else {
                 null
             }
-            return ProtocolMessage(type, id, payload, root.getLong("timestamp_ms"), ackFor)
+            return ProtocolMessage(type, id, payload, timestampMs, ackFor)
         }
 
         /** Health sync ACKs are sent only after durable import; other non-ACK messages acknowledge receipt. */
         fun shouldAutomaticallyAck(message: ProtocolMessage): Boolean =
             message.type != MessageType.ACK && message.type != MessageType.HEALTH_SYNC && message.id.isNotBlank()
 
-        /** Builds an ACK with an explicit correlation target and a successful result by default. */
-        fun ack(ackFor: String, success: Boolean = true, error: String? = null): ProtocolMessage = ProtocolMessage(
+        /** Builds an ACK with an explicit correlation target and result. */
+        fun ack(ackFor: String, success: Boolean, error: String? = null): ProtocolMessage = ProtocolMessage(
             type = MessageType.ACK,
             payloadJson = JSONObject().apply {
                 put("success", success)
@@ -92,11 +96,12 @@ data class ProtocolMessage(
                 MessageType.FIND_DEVICE -> copyIfPresent(payload, root, "target", "duration_ms")
                 MessageType.PING -> copyIfPresent(payload, root, "nonce")
                 MessageType.ACK -> {
-                    val correlationId = ackFor ?: payload.optString("ack_for").takeIf { it.isNotBlank() }
-                        ?: error("ACK is missing ackFor")
+                    val correlationId = requireBoundedProtocolIdentifier(ackFor, "ack_for")
+                    val success = payload.opt("success")
+                    require(success is Boolean) { "Cross ACK success must be a Boolean" }
                     root.put("ack_for", correlationId)
-                    root.put("success", if (payload.has("success") && !payload.isNull("success")) payload.getBoolean("success") else true)
-                    copyIfPresent(payload, root, "error")
+                    root.put("success", success)
+                    copyOptionalAckError(payload, root)
                 }
                 MessageType.HELLO -> copyIfPresent(payload, root, "device_id", "device_name", "app_version", "capabilities")
                 null -> Unit
@@ -109,9 +114,11 @@ data class ProtocolMessage(
                 MessageType.MEDIA_STATE -> root.optJSONObject("media_state")
                 MessageType.HEALTH_SYNC -> root.getJSONObject("health_sync")
                 MessageType.ACK -> JSONObject().also { target ->
-                    val correlationId = root.optString("ack_for")
-                    if (correlationId.isNotBlank()) target.put("ack_for", correlationId)
-                    copyIfPresent(root, target, "success", "error")
+                    val success = root.opt("success")
+                    require(success is Boolean) { "Cross ACK success must be a Boolean" }
+                    target.put("ack_for", root.getString("ack_for"))
+                    target.put("success", success)
+                    copyOptionalAckError(root, target)
                 }
                 else -> JSONObject().also { target ->
                     copyIfPresent(root, target, "notification_id", "notification_ids", "action_id", "reply", "command", "target", "duration_ms", "nonce", "device_id", "device_name", "app_version", "capabilities")
@@ -124,9 +131,65 @@ data class ProtocolMessage(
             keys.forEach { key -> if (source.has(key)) target.put(key, source.get(key)) }
         }
 
+        private fun copyOptionalAckError(source: JSONObject, target: JSONObject) {
+            if (!source.has("error") || source.isNull("error")) return
+            val error = source.opt("error")
+            require(error is String) { "Cross ACK error must be a string when present" }
+            target.put("error", error)
+        }
+
         private const val SCHEMA_VERSION = 2
+        private val LEGACY_FIELDS = setOf("id", "for", "health_snapshot")
     }
 }
+
+internal fun validateHelloMessage(message: ProtocolMessage): String {
+    require(message.type == MessageType.HELLO) { "Expected a HELLO message" }
+    requireBoundedProtocolIdentifier(message.id, "request_id")
+    val payload = JSONObject(message.payloadJson)
+    val deviceId = requireBoundedProtocolIdentifier(payload.opt("device_id"), "device_id")
+    mapOf("device_name" to 128, "app_version" to 64).forEach { (key, maxLength) ->
+        require(payload.has(key) && payload.get(key) is String && payload.getString(key).isNotBlank() && payload.getString(key).length <= maxLength) {
+            "HELLO is missing nonblank $key"
+        }
+    }
+    require(payload.has("capabilities") && payload.get("capabilities") is JSONArray) {
+        "HELLO capabilities must be an array"
+    }
+    val capabilities = payload.getJSONArray("capabilities")
+    require(capabilities.length() > 0) { "HELLO capabilities must not be empty" }
+    for (index in 0 until capabilities.length()) {
+        require(capabilities.get(index) is String && capabilities.getString(index).isNotBlank()) {
+            "HELLO capabilities must contain only nonblank strings"
+        }
+    }
+    val advertisedCapabilities = (0 until capabilities.length()).map(capabilities::getString).toSet()
+    require(advertisedCapabilities.containsAll(setOf("media", "health", "find_device"))) {
+        "HELLO is missing required capabilities"
+    }
+    return deviceId
+}
+
+internal fun requireBoundedProtocolIdentifier(value: Any?, field: String): String {
+    require(value is String && value.isNotBlank()) { "Cross message $field must be a nonblank string" }
+    require(StandardCharsets.UTF_8.newEncoder().canEncode(value)) { "Cross message $field is not valid UTF-8" }
+    require(value.toByteArray(StandardCharsets.UTF_8).size <= MAX_PROTOCOL_IDENTIFIER_UTF8_BYTES) {
+        "Cross message $field must be at most $MAX_PROTOCOL_IDENTIFIER_UTF8_BYTES UTF-8 bytes"
+    }
+    return value
+}
+
+private fun requirePositiveIntegralTimestamp(value: Any?): Long {
+    val timestamp = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        else -> throw IllegalArgumentException("Cross timestamp_ms must be an integral JSON number")
+    }
+    require(timestamp > 0L) { "Cross timestamp_ms must be positive" }
+    return timestamp
+}
+
+internal const val MAX_PROTOCOL_IDENTIFIER_UTF8_BYTES = 128
 
 /** JSON chunk codec compatible with CrossFrameCodec on watchOS. */
 object FrameCodec {
@@ -148,7 +211,7 @@ object FrameCodec {
         private var total = 0
         private val parts = mutableMapOf<Int, ByteArray>()
         private var payloadBytes = 0
-        private var startedAtMs: Long? = null
+        private var lastAcceptedAtMs: Long? = null
 
         init {
             require(timeoutMs > 0) { "timeoutMs must be positive" }
@@ -157,12 +220,11 @@ object FrameCodec {
         fun accept(frameBytes: ByteArray): ByteArray? {
             val frame = decodeFrame(frameBytes) ?: return null
             val now = nowMs()
-            if (messageId != null && startedAtMs != null && now - startedAtMs!! >= timeoutMs) reset()
+            if (messageId != null && lastAcceptedAtMs != null && now - lastAcceptedAtMs!! >= timeoutMs) reset()
             if (messageId != frame.messageId || total != frame.total) {
                 reset()
                 messageId = frame.messageId
                 total = frame.total
-                startedAtMs = now
             }
             if (parts.containsKey(frame.index)) return null
             if (payloadBytes + frame.data.size > MAX_MESSAGE_BYTES) {
@@ -171,6 +233,7 @@ object FrameCodec {
             }
             parts[frame.index] = frame.data
             payloadBytes += frame.data.size
+            lastAcceptedAtMs = now
             if (parts.size != total || (0 until total).any { it !in parts }) return null
             val result = ByteArray(payloadBytes)
             var offset = 0
@@ -187,7 +250,7 @@ object FrameCodec {
             messageId = null
             total = 0
             payloadBytes = 0
-            startedAtMs = null
+            lastAcceptedAtMs = null
             parts.clear()
         }
     }
@@ -211,13 +274,20 @@ object FrameCodec {
     }
 
     private fun decodeFrame(bytes: ByteArray): Frame? {
+        // Fallback: an untrusted BLE write can contain a truncated or malformed chunk; dropping that
+        // chunk is recoverable because only a complete, independently validated frame is delivered.
         return runCatching {
             if (bytes.size > MAX_FRAME_ENVELOPE_BYTES) return@runCatching null
             val root = JSONObject(bytes.toString(StandardCharsets.UTF_8))
-            val id = root.getString("frame_id")
-            val index = root.getInt("chunk_index")
-            val total = root.getInt("chunk_count")
-            val data = Base64.getDecoder().decode(root.getString("payload"))
+            val id = root.opt("frame_id")
+            if (id !is String) return@runCatching null
+            val index = root.opt("chunk_index")
+            if (index !is Int) return@runCatching null
+            val total = root.opt("chunk_count")
+            if (total !is Int) return@runCatching null
+            val encodedPayload = root.opt("payload")
+            if (encodedPayload !is String) return@runCatching null
+            val data = Base64.getDecoder().decode(encodedPayload)
             if (id.isBlank() || total !in 1..MAX_CHUNK_COUNT || index !in 0 until total || data.size > DEFAULT_CHUNK_SIZE) return@runCatching null
             Frame(id, index, total, data)
         }.getOrNull()

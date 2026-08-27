@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,7 +57,10 @@ import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.isSystemInDarkTheme
 import android.os.Build
 import androidx.compose.ui.Alignment
@@ -477,9 +481,12 @@ private fun FindDeviceCard(viewModel: CrossViewModel) {
 /** Settings route for platform permissions and special access only. */
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, requestPermissions: () -> Unit, requestHealthConnectPermissions: () -> Unit, openOverview: () -> Unit) {
+fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, requestPermissions: () -> Unit, requestHealthConnectPermissions: () -> Unit, openHealthPrivacy: () -> Unit, openOverview: () -> Unit) {
     val useRail = windowSize.widthSizeClass != WindowWidthSizeClass.Compact
     val healthStatus by viewModel.runtime.healthConnect.status.collectAsStateWithLifecycle()
+    var showReplaceWatchConfirmation by rememberSaveable { mutableStateOf(false) }
+    var replacementSucceeded by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var replacementStatus by rememberSaveable { mutableStateOf<String?>(null) }
     val settingsContent: @Composable (PaddingValues) -> Unit = { padding ->
         LazyColumn(
             contentPadding = PaddingValues(horizontal = PagePadding, vertical = 16.dp),
@@ -508,13 +515,81 @@ fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, reque
                         ) {
                             Text(if (healthStatus is HealthSyncStatus.PermissionRequired) "Grant health data access" else "Review health data access")
                         }
+                        OutlinedButton(
+                            onClick = openHealthPrivacy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("How Cross uses health data")
+                        }
                         val colors = healthStatusColors(healthStatus)
                         StatusPill(healthStatusLabel(healthStatus), colors.first, colors.second)
                         Text(healthStatusDetail(healthStatus), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
+            item {
+                SectionHeader(
+                    "Watch pairing",
+                    "Replace the trusted Apple Watch only when moving Cross to a different watch.",
+                )
+            }
+            item {
+                Card(elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Replacing the paired watch disconnects the current watch and clears its trusted identity.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedButton(
+                            onClick = { showReplaceWatchConfirmation = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Replace paired watch")
+                        }
+                        replacementStatus?.let { status ->
+                            val colors = if (replacementSucceeded == true) {
+                                MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                            }
+                            StatusPill(status, colors.first, colors.second)
+                        }
+                    }
+                }
+            }
         }
+    }
+    if (showReplaceWatchConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showReplaceWatchConfirmation = false },
+            title = { Text("Replace paired watch?") },
+            text = {
+                Text("The current watch will be disconnected and forgotten. Cross will then advertise for a replacement watch. This cannot be undone without pairing again.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val result = viewModel.replacePairedWatch()
+                        replacementSucceeded = result.isSuccess
+                        replacementStatus = if (result.isSuccess) {
+                            "Paired watch cleared. Cross is advertising for a replacement watch."
+                        } else {
+                            val error = checkNotNull(result.exceptionOrNull()) { "Failed peer replacement did not contain an error" }
+                            "Watch replacement failed: $error"
+                        }
+                        showReplaceWatchConfirmation = false
+                    },
+                ) {
+                    Text("Replace watch")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showReplaceWatchConfirmation = false }) {
+                    Text("Keep current watch")
+                }
+            },
+        )
     }
     if (useRail) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -531,6 +606,43 @@ fun SettingsScreen(windowSize: WindowSizeClass, viewModel: CrossViewModel, reque
             topBar = { TopBar("Settings") },
             bottomBar = { AppNavigationBar(settingsSelected = true, onOverview = openOverview, onSettings = {}) },
         ) { padding -> settingsContent(padding) }
+    }
+}
+
+/** In-app Health Connect rationale used by both platform privacy intents and Settings. */
+@Composable
+fun HealthDataPrivacyScreen(onBack: () -> Unit) {
+    Scaffold(topBar = { TopBar("Health data privacy", onBack = onBack) }) { padding ->
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = PagePadding, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.fillMaxSize().padding(padding),
+        ) {
+            item {
+                SectionHeader(
+                    "What Cross accesses",
+                    "Cross reads sleep sessions and workouts on your Apple Watch so you can copy them to this phone.",
+                )
+            }
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(CardPadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            "Cross writes only those sleep and workout sessions, plus their active energy and distance, to Health Connect on this phone.",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            "The watch and phone communicate directly over encrypted Bluetooth. Cross has no cloud service and does not upload this health data.",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            "To revoke access, open Health Connect, choose App permissions, select Cross, and turn off its health permissions. You can also remove Cross data from Health Connect.",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

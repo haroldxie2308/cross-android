@@ -11,8 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,8 +25,10 @@ import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSiz
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import com.cross.app.ui.CrossTheme
 import com.cross.app.ui.HomeScreen
+import com.cross.app.ui.HealthDataPrivacyScreen
 import com.cross.app.ui.NotificationRulesScreen
 import com.cross.app.ui.SettingsScreen
+import com.cross.app.health.HealthPermissionRationale
 
 /** Main entry point. Compose window size classes allow the same navigation to become a rail on foldables/tablets. */
 class MainActivity : ComponentActivity() {
@@ -43,7 +43,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { CrossRoot(viewModel) }
+        setContent { CrossRoot(viewModel, HealthPermissionRationale.handles(intent?.action)) }
     }
 
     override fun onResume() {
@@ -55,10 +55,11 @@ class MainActivity : ComponentActivity() {
 /** Navigation and runtime permission shell. Platform settings screens remain the source of truth for special access. */
 @Composable
 @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
-private fun CrossRoot(viewModel: CrossViewModel) {
+private fun CrossRoot(viewModel: CrossViewModel, showHealthPrivacyOnLaunch: Boolean) {
     val context = LocalContext.current
+    val activity = context as ComponentActivity
     val navController = rememberNavController()
-    val windowSize = calculateWindowSizeClass(context as ComponentActivity)
+    val windowSize = calculateWindowSizeClass(activity)
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { viewModel.refreshPermissions(); viewModel.startBle() }
     val healthPermissions = rememberLauncherForActivityResult(viewModel.runtime.healthConnect.permissionRequestContract()) {
         viewModel.runtime.syncPendingHealthToHealthConnect()
@@ -98,17 +99,27 @@ private fun CrossRoot(viewModel: CrossViewModel) {
     CrossTheme {
         NavHost(
             navController = navController,
-            startDestination = "home",
-            enterTransition = { EnterTransition.None },
-            exitTransition = { ExitTransition.None },
-            popEnterTransition = { EnterTransition.None },
-            popExitTransition = { ExitTransition.None },
+            startDestination = if (showHealthPrivacyOnLaunch) "health_privacy" else "home",
         ) {
             composable("home") {
                 HomeScreen(windowSize, connection, media, health, healthStatus, viewModel, requestPermissions, openNotificationRules = { navController.navigate("notification_rules") }, openSettings = { openTopLevel("settings") })
             }
             composable("notification_rules") { NotificationRulesScreen(viewModel, onBack = { navController.popBackStack() }) }
-            composable("settings") { SettingsScreen(windowSize, viewModel, requestPermissions, requestHealthConnectPermissions, openOverview = { openTopLevel("home") }) }
+            composable("settings") {
+                SettingsScreen(
+                    windowSize,
+                    viewModel,
+                    requestPermissions,
+                    requestHealthConnectPermissions,
+                    openHealthPrivacy = { navController.navigate("health_privacy") },
+                    openOverview = { openTopLevel("home") },
+                )
+            }
+            composable("health_privacy") {
+                HealthDataPrivacyScreen(onBack = {
+                    if (!navController.popBackStack()) activity.finish()
+                })
+            }
         }
     }
 }
@@ -131,6 +142,7 @@ class CrossViewModel(val runtime: CrossRuntime) : ViewModel() {
 
     fun startBle() { runtime.startBleService() }
     fun stopBle() { runtime.stopBleService() }
+    fun replacePairedWatch(): Result<Unit> = runtime.replacePairedWatch()
     fun volumeDown() = runtime.media.adjustVolume(android.media.AudioManager.ADJUST_LOWER)
     fun volumeUp() = runtime.media.adjustVolume(android.media.AudioManager.ADJUST_RAISE)
     fun openNotificationAccess(context: android.content.Context) {
