@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
 
-/** Cross v1 wire messages. The JSON shape mirrors the watchOS Codable envelope. */
+/** Cross v2 wire messages. The JSON shape mirrors the watchOS Codable envelope. */
 enum class MessageType(val wireName: String) {
     HELLO("hello"),
     NOTIFICATION("notification"),
@@ -15,7 +15,7 @@ enum class MessageType(val wireName: String) {
     NOTIFICATION_ACTION("notification_action"),
     MEDIA_STATE("media_state"),
     MEDIA_COMMAND("media_command"),
-    HEALTH_SNAPSHOT("health_snapshot"),
+    HEALTH_SYNC("health_sync"),
     FIND_DEVICE("find_device"),
     PING("ping"),
     ACK("ack");
@@ -37,7 +37,7 @@ data class ProtocolMessage(
     fun toJson(): String {
         val payload = JSONObject(payloadJson)
         return JSONObject()
-            .put("schema_version", 1)
+            .put("schema_version", SCHEMA_VERSION)
             .put("type", type.wireName)
             .put("request_id", id)
             .put("timestamp_ms", timestampMs)
@@ -46,24 +46,25 @@ data class ProtocolMessage(
     }
 
     companion object {
-        /** Decodes either the current watch envelope or the original generic Android envelope. */
+        /** Decodes the required schema-v2 watch envelope. */
         fun fromJson(json: String): ProtocolMessage {
             val root = JSONObject(json)
+            require(root.getInt("schema_version") == SCHEMA_VERSION) { "Unsupported Cross schema_version" }
             val type = MessageType.fromWireName(root.getString("type")) ?: error("Unsupported Cross message type")
-            val id = root.optString("request_id", root.optString("id", "")).takeIf { it.isNotBlank() } ?: ""
+            val id = root.getString("request_id").also { require(it.isNotBlank()) { "Cross message request_id must not be blank" } }
             val payload = extractTypedPayload(root, type)
             val ackFor = if (type == MessageType.ACK) {
-                root.optString("ack_for", root.optString("for")).takeIf { it.isNotBlank() }
+                root.getString("ack_for").takeIf { it.isNotBlank() }
                     ?: error("ACK is missing ack_for")
             } else {
                 null
             }
-            return ProtocolMessage(type, id, payload, root.optLong("timestamp_ms", System.currentTimeMillis()), ackFor)
+            return ProtocolMessage(type, id, payload, root.getLong("timestamp_ms"), ackFor)
         }
 
-        /** Incoming ACKs are terminal; other messages need a real request ID to be acknowledged. */
+        /** Health sync ACKs are sent only after durable import; other non-ACK messages acknowledge receipt. */
         fun shouldAutomaticallyAck(message: ProtocolMessage): Boolean =
-            message.type != MessageType.ACK && message.id.isNotBlank()
+            message.type != MessageType.ACK && message.type != MessageType.HEALTH_SYNC && message.id.isNotBlank()
 
         /** Builds an ACK with an explicit correlation target and a successful result by default. */
         fun ack(ackFor: String, success: Boolean = true, error: String? = null): ProtocolMessage = ProtocolMessage(
@@ -85,13 +86,13 @@ data class ProtocolMessage(
                 MessageType.NOTIFICATION_REMOVED, MessageType.NOTIFICATION_SYNC -> copyIfPresent(payload, root, "notification_id", "notification_ids")
                 MessageType.NOTIFICATION_SYNC_REQUEST -> Unit
                 MessageType.MEDIA_STATE -> root.put("media_state", payload)
-                MessageType.HEALTH_SNAPSHOT -> root.put("health_snapshot", payload)
+                MessageType.HEALTH_SYNC -> root.put("health_sync", payload)
                 MessageType.NOTIFICATION_ACTION -> copyIfPresent(payload, root, "notification_id", "action_id", "reply")
                 MessageType.MEDIA_COMMAND -> copyIfPresent(payload, root, "command")
                 MessageType.FIND_DEVICE -> copyIfPresent(payload, root, "target", "duration_ms")
                 MessageType.PING -> copyIfPresent(payload, root, "nonce")
                 MessageType.ACK -> {
-                    val correlationId = ackFor ?: payload.optString("ack_for", payload.optString("for")).takeIf { it.isNotBlank() }
+                    val correlationId = ackFor ?: payload.optString("ack_for").takeIf { it.isNotBlank() }
                         ?: error("ACK is missing ackFor")
                     root.put("ack_for", correlationId)
                     root.put("success", if (payload.has("success") && !payload.isNull("success")) payload.getBoolean("success") else true)
@@ -106,9 +107,9 @@ data class ProtocolMessage(
             val payload = when (type) {
                 MessageType.NOTIFICATION -> root.optJSONObject("notification")
                 MessageType.MEDIA_STATE -> root.optJSONObject("media_state")
-                MessageType.HEALTH_SNAPSHOT -> root.optJSONObject("health_snapshot")
+                MessageType.HEALTH_SYNC -> root.getJSONObject("health_sync")
                 MessageType.ACK -> JSONObject().also { target ->
-                    val correlationId = root.optString("ack_for", root.optString("for"))
+                    val correlationId = root.optString("ack_for")
                     if (correlationId.isNotBlank()) target.put("ack_for", correlationId)
                     copyIfPresent(root, target, "success", "error")
                 }
@@ -122,6 +123,8 @@ data class ProtocolMessage(
         private fun copyIfPresent(source: JSONObject, target: JSONObject, vararg keys: String) {
             keys.forEach { key -> if (source.has(key)) target.put(key, source.get(key)) }
         }
+
+        private const val SCHEMA_VERSION = 2
     }
 }
 
